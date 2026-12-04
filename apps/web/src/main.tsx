@@ -1,0 +1,1980 @@
+import { useMediaState } from './mediaState';
+import { ObsMode } from './ObsMode';
+import { ObsView } from './ObsView';
+import { useConfirmation } from './confirm';
+import { notifyTone, resumeListening } from './listening';
+import {
+  defaultVideo,
+  videoConstraints,
+} from '../../../packages/recording/src/quality';
+import { createRoot } from 'react-dom/client';
+import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import {
+  Mic,
+  MicOff,
+  Video,
+  VideoOff,
+  Settings2,
+  Users,
+  Copy,
+  Check,
+  LogOut,
+  FolderOpen,
+  Pause,
+  Play,
+  Square,
+  Circle,
+  LoaderCircle,
+  Bookmark,
+  MonitorUp,
+  MonitorPlay,
+  X,
+  Link,
+  LockKeyhole,
+  Unlock,
+  UserPlus,
+  UserX,
+  HardDrive,
+  Radio,
+  ArrowUpRight,
+  MoreHorizontal,
+  Bell,
+  Headphones,
+  HeadphoneOff,
+} from 'lucide-react';
+import { product, signalingUrl, communityHosting, loadRuntime } from './config';
+import { readInvitation, Session, type View, type RoomAccess } from './session';
+import {
+  defaultPreferences,
+  type Preferences,
+} from '../../../packages/platform/src/preferences';
+import type { CompileStatus } from '../../../packages/platform/src/index';
+import type { IncomingRecorder } from '../../../packages/recording/src/incoming';
+import { Tile, IconButton, RecordingConsent, ConfirmLeave } from './ui';
+import {
+  downloadPendingPackages,
+  pendingPackageSummary,
+} from '../../../packages/recording/src/upload';
+import { Settings } from './Settings';
+import type {
+  MicrophoneEngine,
+  VoiceStatus,
+} from '../../../packages/audio/src/engine';
+import './style.css';
+const emptyView: View = {
+  self: '',
+  peers: [],
+  status: 'Preflight',
+  locked: false,
+  error: '',
+};
+const clock = (ms: number) =>
+  new Date(Math.max(0, ms)).toISOString().slice(11, 19);
+function App() {
+  const { ask, confirmation } = useConfirmation();
+  const [backups, setBackups] = useState({ count: 0, bytes: 0 });
+  const desktop = window.studioDesktop;
+  const [preferences, setPreferences] = useState<Preferences>(
+    structuredClone(defaultPreferences),
+  );
+  const [fallbackName] = useState(
+    () => 'guest_' + crypto.randomUUID().replaceAll('-', '').slice(0, 6),
+  );
+  const [appVersion, setAppVersion] = useState('');
+  const [hydrated, setHydrated] = useState(!desktop);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [obsOpen, setObsOpen] = useState(false);
+  const [destination, setDestination] = useState('');
+  const [availableBytes, setAvailableBytes] = useState(0);
+  const [stream, setStream] = useState<MediaStream>();
+  const [rawAudio, setRawAudio] = useState<MediaStream>();
+  const streamRef = useRef<MediaStream | undefined>(undefined);
+  const microphoneRef = useRef<MicrophoneEngine | undefined>(undefined);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>();
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [entering, setEntering] = useState(false);
+  const [participantsOpen, setParticipantsOpen] = useState(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  const [leaveBusy, setLeaveBusy] = useState(false);
+  const [leaveError, setLeaveError] = useState('');
+  const [deafened, setDeafened] = useState(false);
+  const [dismissedReminder, setDismissedReminder] = useState(0);
+  const [reminderCooling, setReminderCooling] = useState(false);
+  const [talking, setTalking] = useState(false);
+  const knownPeers = useRef(new Map<string, string>());
+  const pttHeld = useRef(false);
+  const [initialInvite] = useState(() => {
+    try {
+      return { access: readInvitation(), error: '' };
+    } catch (e) {
+      return { access: undefined, error: String(e) };
+    }
+  });
+  const [invitation, setInvitation] = useState(initialInvite.access);
+  const [joinMode, setJoinMode] = useState(false);
+  const [joinLink, setJoinLink] = useState('');
+  const [session, setSession] = useState<Session>();
+  const sessionRef = useRef<Session | undefined>(undefined);
+  const [view, setView] = useState<View>(emptyView);
+  const [muted, setMuted] = useState(false);
+  const effectiveMuted = muted || (!!preferences.pushToTalk && !talking);
+  const consentPrompt =
+    !!view.consentReminder && view.consentReminder !== dismissedReminder;
+  function dismissReminder() {
+    setDismissedReminder(view.consentReminder || 0);
+  }
+
+  const [cameraOff, setCameraOff] = useState(false);
+  const media = useMediaState(stream);
+  const microphoneOff = !media.audio || effectiveMuted;
+  const videoOff = !media.video || cameraOff;
+  const [copied, setCopied] = useState(false);
+  const [inviteText, setInviteText] = useState('');
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [volumes, setVolumes] = useState<Record<string, number>>({});
+  const [network, setNetwork] = useState('');
+  const [elapsed, setElapsed] = useState(0);
+  const recordRef = useRef<IncomingRecorder | undefined>(undefined);
+  const [lastTake, setLastTake] = useState('');
+  const [takeDirectory, setTakeDirectory] = useState('');
+  const [recordStatus, setRecordStatus] = useState({
+    state: 'Not recording',
+    bytes: 0,
+    segments: 0,
+    error: undefined as string | undefined,
+  });
+  const [compilation, setCompilation] = useState<CompileStatus>({
+    state: 'idle',
+    completed: 0,
+    total: 0,
+    message: '',
+  });
+  const [sharing, setSharing] = useState<MediaStream>();
+  const [notice, setNotice] = useState('');
+  const compile = useCallback(
+    async (id: string) => {
+      if (!desktop) return;
+      if (
+        recordRef.current &&
+        ['recording', 'paused'].includes(recordRef.current.state) &&
+        !(await ask(
+          'Compile while recording?',
+          'Export uses CPU and disk bandwidth and may affect the live call. An active take export is a snapshot and may be incomplete. Original packages are kept.',
+        ))
+      )
+        return;
+      setError('');
+      setCompilation({
+        state: 'running',
+        completed: 0,
+        total: 0,
+        message: 'Verifying packages',
+      });
+      try {
+        const status = await desktop.compile(id);
+        setCompilation(status);
+        setNotice(
+          'Tracks compiled. Open the recording folder to find the export.',
+        );
+      } catch (e) {
+        setError(String(e));
+        try {
+          const status = await desktop.toolStatus();
+          setCompilation(status.compilation);
+        } catch {
+          setCompilation({
+            state: 'error',
+            completed: 0,
+            total: 0,
+            message: String(e),
+          });
+        }
+      }
+    },
+    [desktop, ask],
+  );
+  useEffect(() => {
+    if (!desktop) return;
+    void Promise.all([desktop.getPreferences(), desktop.info()])
+      .then(([prefs, info]) => {
+        setPreferences(prefs);
+        setAppVersion(info.version);
+        setDestination(info.destination);
+        setAvailableBytes(info.availableBytes);
+        setHydrated(true);
+      })
+      .catch((e) => {
+        setError(String(e));
+        setHydrated(true);
+      });
+  }, [desktop]);
+  useEffect(() => {
+    if (!desktop || !hydrated) return;
+    const timer = setTimeout(() => {
+      void desktop
+        .savePreferences(preferences)
+        .then((result) => {
+          if (!result.secretsSaved)
+            setNotice(
+              'Preferences saved. Secrets are kept only for this run because the OS keyring is unavailable.',
+            );
+        })
+        .catch((e) => setError(String(e)));
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [desktop, hydrated, preferences]);
+  useEffect(() => {
+    const media = matchMedia('(prefers-color-scheme: light)');
+    const apply = () =>
+      (document.documentElement.dataset.theme =
+        preferences.theme === 'system'
+          ? media.matches
+            ? 'light'
+            : 'dark'
+          : preferences.theme);
+    apply();
+    media.addEventListener('change', apply);
+    return () => media.removeEventListener('change', apply);
+  }, [preferences.theme]);
+  useEffect(() => {
+    const microphone = microphoneRef.current;
+    if (microphone)
+      void microphone
+        .configure(preferences.voice, {
+          echoCancellation: preferences.echoCancellation,
+          autoGainControl: preferences.autoGainControl,
+        })
+        .catch((e) => setError(String(e)));
+  }, [
+    stream,
+    preferences.voice,
+    preferences.echoCancellation,
+    preferences.autoGainControl,
+  ]);
+  useEffect(() => {
+    session?.setRecordingAudio(
+      preferences.recordingAudio === 'processed'
+        ? undefined
+        : rawAudio?.getAudioTracks()[0],
+    );
+    session?.setVideoQuality(preferences.video || defaultVideo);
+  }, [session, preferences.recordingAudio, rawAudio, preferences.video]);
+  useEffect(() => {
+    const camera = stream?.getVideoTracks()[0];
+    if (camera)
+      void camera
+        .applyConstraints(videoConstraints(preferences.video || defaultVideo))
+        .catch((e) => setError(String(e)));
+  }, [stream, preferences.video, view.recording?.active]);
+  useEffect(
+    () => () => {
+      sessionRef.current?.close();
+      void microphoneRef.current?.close();
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+    },
+    [],
+  );
+  useEffect(() => {
+    if (view.error && recordRef.current?.state === 'armed')
+      void recordRef.current.stop().catch((error) => setError(String(error)));
+  }, [view.error]);
+  const taking = [
+    'Starting',
+    'Recording local tracks',
+    'Finalizing',
+    'Paused',
+    'Recording error',
+    'Saving failed; retry',
+  ].includes(recordStatus.state);
+  useEffect(() => {
+    const recorder = recordRef.current;
+    if (!recorder) return;
+    if (view.recording?.active) {
+      if (view.recording.paused)
+        void recorder.pause().catch((e) => setError(String(e)));
+      else if (recorder.state === 'paused')
+        void recorder.resume().catch((e) => setError(String(e)));
+      else recorder.start();
+    } else if (['recording', 'paused', 'error'].includes(recorder.state))
+      void recorder
+        .stop()
+        .then(() => {
+          if (preferences.autoCompile && lastTake) void compile(lastTake);
+        })
+        .catch((e) => setError(String(e)));
+  }, [
+    view.recording?.active,
+    view.recording?.paused,
+    preferences.autoCompile,
+    lastTake,
+    compile,
+  ]);
+  useEffect(() => {
+    if (!view.recording?.active) return;
+    const timer = setInterval(
+      () => setElapsed(recordRef.current?.timeMs() || 0),
+      200,
+    );
+    return () => clearInterval(timer);
+  }, [view.recording?.active]);
+  useEffect(() => {
+    if (compilation.state !== 'running' || !desktop) return;
+    const timer = setInterval(
+      () =>
+        void desktop
+          .toolStatus()
+          .then((s) => setCompilation(s.compilation))
+          .catch(() => {}),
+      500,
+    );
+    return () => clearInterval(timer);
+  }, [compilation.state, desktop]);
+  useEffect(() => {
+    if (!desktop || !session || preferences.host.connectionMode !== 'ngrok')
+      return;
+    let disposed = false;
+    const timer = setInterval(() => {
+      void desktop
+        .toolStatus()
+        .then((status) => {
+          if (!disposed && status.tunnel.state === 'error')
+            setError(status.tunnel.error);
+        })
+        .catch((e) => {
+          if (!disposed) setError(String(e));
+        });
+    }, 3000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [desktop, session, preferences.host.connectionMode]);
+  function setMicrophoneMuted(value: boolean) {
+    microphoneRef.current?.setEnabled(!value);
+    streamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !value;
+    });
+    setMuted(value);
+  }
+  useEffect(() => {
+    microphoneRef.current?.setEnabled(!effectiveMuted);
+    streamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !effectiveMuted;
+    });
+  }, [effectiveMuted, stream]);
+  useEffect(() => {
+    if (!reminderCooling) return;
+    const timer = setTimeout(() => setReminderCooling(false), 10000);
+    return () => clearTimeout(timer);
+  }, [reminderCooling]);
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.type === 'keyup' && event.code === 'Space' && pttHeld.current) {
+        pttHeld.current = false;
+        setTalking(false);
+        microphoneRef.current?.setEnabled(false);
+        return;
+      }
+      if (
+        !session ||
+        document.querySelector('dialog[open]') ||
+        (event.target instanceof HTMLElement &&
+          (event.target.isContentEditable ||
+            /INPUT|TEXTAREA|SELECT/.test(event.target.tagName)))
+      )
+        return;
+      if (
+        event.code === 'Space' &&
+        preferences.pushToTalk &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        if (event.type === 'keydown' && !event.repeat) {
+          pttHeld.current = true;
+          setTalking(true);
+          setMicrophoneMuted(false);
+        } else if (event.type === 'keyup') {
+          pttHeld.current = false;
+          setTalking(false);
+          microphoneRef.current?.setEnabled(false);
+        }
+        return;
+      }
+      if (
+        event.type === 'keydown' &&
+        !event.repeat &&
+        event.altKey &&
+        event.shiftKey
+      ) {
+        if (event.code === 'KeyM') {
+          event.preventDefault();
+          setMicrophoneMuted(!muted);
+        }
+        if (event.code === 'KeyD') {
+          event.preventDefault();
+          resumeListening();
+          setDeafened((value) => !value);
+        }
+      }
+    };
+    const release = () => {
+      if (pttHeld.current) {
+        pttHeld.current = false;
+        setTalking(false);
+        microphoneRef.current?.setEnabled(false);
+      }
+    };
+    window.addEventListener('keydown', handler);
+    window.addEventListener('keyup', handler);
+    window.addEventListener('blur', release);
+    return () => {
+      window.removeEventListener('keydown', handler);
+      window.removeEventListener('keyup', handler);
+      window.removeEventListener('blur', release);
+    };
+  }, [session, preferences.pushToTalk, muted]);
+  useEffect(() => {
+    if (!session) return;
+    for (const peer of view.peers) {
+      if (
+        !knownPeers.current.has(peer.participant.id) &&
+        session.access.role === 'host'
+      ) {
+        notifyTone(preferences.notificationVolume ?? 0.35);
+        setNotice(
+          `${peer.participant.name} ${peer.participant.admitted ? 'joined the studio' : 'is waiting to join'}`,
+        );
+      }
+      knownPeers.current.set(peer.participant.id, peer.participant.name);
+      if (knownPeers.current.size > 128)
+        knownPeers.current.delete(knownPeers.current.keys().next().value!);
+    }
+  }, [view.peers, session, preferences.notificationVolume]);
+  useEffect(() => {
+    if (view.consentReminder) {
+      notifyTone(preferences.notificationVolume ?? 0.35);
+    }
+  }, [view.consentReminder, preferences.notificationVolume]);
+  useEffect(() => {
+    const prevent = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    if (session || backups.count)
+      window.addEventListener('beforeunload', prevent);
+    return () => window.removeEventListener('beforeunload', prevent);
+  }, [session, backups.count]);
+  useEffect(() => {
+    if (desktop && !invitation) return;
+    let cancelled = false;
+    const refresh = () =>
+      void pendingPackageSummary()
+        .then((value) => {
+          if (!cancelled) setBackups(value);
+        })
+        .catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [desktop, invitation]);
+  useEffect(
+    () =>
+      desktop?.onRequestLeave(() => {
+        if (!session) {
+          void desktop
+            .stopHost()
+            .then(() => window.close())
+            .catch((e) => setError(String(e)));
+          return;
+        }
+        setLeaveError('');
+        setLeaveOpen(true);
+      }),
+    [desktop, session],
+  );
+  async function allowCaptureChange(label: string) {
+    if (!view.recording?.active) return true;
+    if (
+      !(await ask(
+        label,
+        'This finishes the current take for everyone before changing capture. Saved packages are kept and the call stays connected. Start a new take afterward; guests must approve recording again if they withdrew consent.',
+        'Finish take and continue',
+      ))
+    )
+      return false;
+    setBusy(true);
+    try {
+      if (session?.access.role === 'host' && recordRef.current) {
+        session.send({ v: 1, type: 'recording', active: false });
+        await recordRef.current.stop();
+      } else await session?.finishCaptureChange();
+      setNotice(
+        'Previous take finished. Change capture, then start a new take when everyone is ready.',
+      );
+      return true;
+    } catch (error) {
+      setError(String(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function preview(kind: 'audio' | 'video' | 'both' = 'both') {
+    if (!(await allowCaptureChange('Change capture devices?'))) return;
+    setBusy(true);
+    setError('');
+    let input: MediaStream | undefined,
+      microphone: MicrophoneEngine | undefined,
+      captureContext: AudioContext | undefined;
+    const wantAudio = kind !== 'video',
+      wantVideo =
+        kind === 'video' || (kind === 'both' && !preferences.audioOnly);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia)
+        throw new Error('Trusted HTTPS is required to enable devices.');
+      if (wantAudio) {
+        captureContext = new AudioContext({
+          sampleRate: 48000,
+          latencyHint: 'interactive',
+        });
+        await captureContext.resume();
+      }
+      input = await navigator.mediaDevices.getUserMedia({
+        audio: wantAudio
+          ? {
+              ...(preferences.microphoneId
+                ? { deviceId: { ideal: preferences.microphoneId } }
+                : {}),
+              echoCancellation: preferences.echoCancellation,
+              noiseSuppression:
+                preferences.voice.enabled &&
+                preferences.voice.denoise === 'browser',
+              autoGainControl: preferences.autoGainControl,
+              sampleRate: { ideal: 48000 },
+              channelCount: { ideal: 1 },
+            }
+          : false,
+        video: wantVideo
+          ? {
+              ...(preferences.cameraId
+                ? { deviceId: { ideal: preferences.cameraId } }
+                : {}),
+              ...videoConstraints(preferences.video || defaultVideo),
+            }
+          : false,
+      });
+      if (wantAudio) {
+        const { MicrophoneEngine } =
+          await import('../../../packages/audio/src/engine');
+        microphone = new MicrophoneEngine(
+          input.getAudioTracks()[0],
+          (status) => {
+            setVoiceStatus(status);
+            if (status.inputEnded) {
+              setMuted(true);
+              if (sessionRef.current?.access.role === 'guest')
+                sessionRef.current.send({
+                  v: 1,
+                  type: 'consent',
+                  allow: false,
+                });
+              else if (
+                recordRef.current &&
+                ['armed', 'recording', 'paused'].includes(
+                  recordRef.current.state,
+                )
+              )
+                void recordRef.current
+                  .abort(new Error('Host microphone disconnected'))
+                  .catch((e) => setError(String(e)));
+            }
+          },
+          captureContext,
+        );
+        await microphone.initialize(preferences.voice, {
+          echoCancellation: preferences.echoCancellation,
+          autoGainControl: preferences.autoGainControl,
+        });
+      }
+      const previousTracks = streamRef.current?.getTracks() || [];
+      const added = [
+        ...(microphone?.stream.getAudioTracks() || []),
+        ...input.getVideoTracks(),
+      ];
+      for (const track of added) await sessionRef.current?.replaceTrack(track);
+      if (wantAudio) {
+        await microphoneRef.current?.close();
+        microphoneRef.current = microphone;
+        setRawAudio(new MediaStream(input.getAudioTracks()));
+        if (preferences.recordingAudio !== 'processed')
+          sessionRef.current?.setRecordingAudio(input.getAudioTracks()[0]);
+        setMuted(false);
+      }
+      previousTracks
+        .filter((t) => added.some((next) => next.kind === t.kind))
+        .forEach((t) => t.stop());
+      const next = new MediaStream([
+        ...previousTracks.filter(
+          (t) => !added.some((next) => next.kind === t.kind),
+        ),
+        ...added,
+      ]);
+      streamRef.current = next;
+      setStream(next);
+      if (wantVideo) setCameraOff(false);
+      setDevices(await navigator.mediaDevices.enumerateDevices());
+    } catch (e) {
+      await microphone?.close();
+      if (!microphone && captureContext) await captureContext.close();
+      input?.getTracks().forEach((t) => t.stop());
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function chooseFolder() {
+    if (
+      view.recording?.active &&
+      !(await ask(
+        'Choose a new recording folder?',
+        'The current take will keep saving in its original folder. New takes use your newly selected folder; existing packages will not be moved.',
+        'Choose folder',
+      ))
+    )
+      return false;
+    try {
+      const info = await desktop!.chooseDestination();
+      if (info) {
+        setDestination(info.destination);
+        setAvailableBytes(info.availableBytes);
+        return true;
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+    return false;
+  }
+  async function enter() {
+    resumeListening();
+    const local = stream || new MediaStream();
+    const name = preferences.name.trim() || fallbackName;
+    if (!stream) {
+      streamRef.current = local;
+      setStream(local);
+    }
+    setPreferences((current) => ({ ...current, name }));
+    setBusy(true);
+    setEntering(true);
+    setError('');
+    try {
+      let access: RoomAccess;
+      if (invitation) {
+        void navigator.storage?.persist?.().catch(() => false);
+        access = invitation;
+      } else if (desktop) {
+        if (!destination && !(await chooseFolder())) return;
+        access = await desktop.startHost(preferences.host);
+        setNetwork(
+          access.guestUrl?.startsWith('https:')
+            ? 'HTTPS endpoint configured'
+            : 'Local computer only',
+        );
+      } else {
+        if (!communityHosting)
+          throw new Error(
+            'Use the desktop app to host, or open a guest invitation.',
+          );
+        const response = await fetch(new URL('/rooms', signalingUrl), {
+          method: 'POST',
+        });
+        if (!response.ok)
+          throw new Error(
+            'Studio service unavailable (' + response.status + ')',
+          );
+        const data = await response.json();
+        access = {
+          id: data.id,
+          token: data.hostToken,
+          guestToken: data.guestToken,
+          role: 'host',
+        };
+      }
+      const next = new Session(access, local, name, setView);
+      sessionRef.current = next;
+      setSession(next);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+      setEntering(false);
+    }
+  }
+  async function switchDevice(kind: 'audio' | 'video', id: string) {
+    if (!(await allowCaptureChange('Change capture devices?'))) return;
+    if (!stream) {
+      await preview(kind);
+      return;
+    }
+    let next: MediaStream | undefined;
+    try {
+      next = await navigator.mediaDevices.getUserMedia(
+        kind === 'audio'
+          ? {
+              audio: {
+                ...(id ? { deviceId: { exact: id } } : {}),
+                echoCancellation: preferences.echoCancellation,
+                noiseSuppression:
+                  preferences.voice.enabled &&
+                  preferences.voice.denoise === 'browser',
+                autoGainControl: preferences.autoGainControl,
+                sampleRate: { ideal: 48000 },
+                channelCount: { ideal: 1 },
+              },
+              video: false,
+            }
+          : {
+              audio: false,
+              video: {
+                ...videoConstraints(preferences.video || defaultVideo),
+                ...(id ? { deviceId: { exact: id } } : {}),
+              },
+            },
+      );
+      const track = next.getTracks()[0];
+      track.enabled = kind === 'audio' ? !muted : !cameraOff;
+      if (kind === 'audio' && microphoneRef.current) {
+        const microphone = microphoneRef.current;
+        await microphone.replaceInput(track);
+        await microphone.configure(preferences.voice, {
+          echoCancellation: preferences.echoCancellation,
+          autoGainControl: preferences.autoGainControl,
+        });
+        setRawAudio(new MediaStream([track]));
+        if (preferences.recordingAudio !== 'processed')
+          sessionRef.current?.setRecordingAudio(track);
+        setDevices(await navigator.mediaDevices.enumerateDevices());
+        setPreferences((current) => ({ ...current, microphoneId: id }));
+        return;
+      }
+      const old =
+        kind === 'audio' ? stream.getAudioTracks() : stream.getVideoTracks();
+      await session?.replaceTrack(track);
+      old.forEach((t) => t.stop());
+      const updated = new MediaStream([
+        ...stream.getTracks().filter((t) => t.kind !== kind),
+        track,
+      ]);
+      streamRef.current = updated;
+      setStream(updated);
+      setPreferences((current) => ({
+        ...current,
+        [kind === 'audio' ? 'microphoneId' : 'cameraId']: id,
+      }));
+    } catch (e) {
+      next?.getTracks().forEach((t) => t.stop());
+      setError(String(e));
+    }
+  }
+  async function copyInvite() {
+    if (!session) return;
+    setCopied(false);
+    const url = new URL(session.access.guestUrl || location.href);
+    url.hash = new URLSearchParams({
+      room: session.access.id,
+      invite: session.access.guestToken!,
+      signal:
+        session.access.guestUrl || session.access.endpoint || signalingUrl,
+    }).toString();
+    setInviteText(url.href);
+    setInviteOpen(true);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      setCopied(true);
+    } catch {
+      setNotice('Copy the invitation below.');
+    }
+  }
+  async function startRecording() {
+    if (!desktop || !session || !stream) return;
+
+    setBusy(true);
+    setError('');
+    try {
+      const peers = view.peers.filter((p) => p.participant.admitted);
+      if (
+        !peers.length ||
+        peers.some(
+          (p) => !p.participant.consent || !p.stream || p.state !== 'connected',
+        )
+      )
+        throw new Error('Connect a guest and get recording consent first.');
+      const { IncomingRecorder } =
+        await import('../../../packages/recording/src/incoming');
+      const take = await desktop.beginRecording(
+        preferences.title || 'Untitled session',
+        [
+          { id: view.self, name: preferences.name },
+          ...peers.map((p) => ({
+            id: p.participant.id,
+            name: p.participant.name,
+          })),
+        ],
+      );
+      setLastTake(take.id);
+      setTakeDirectory(take.directory);
+      const own = new MediaStream([
+        ...(preferences.recordingAudio === 'processed'
+          ? stream.getAudioTracks()
+          : rawAudio?.getAudioTracks() || stream.getAudioTracks()),
+        ...(sharing ? sharing.getVideoTracks() : stream.getVideoTracks()),
+      ]);
+      recordRef.current = new IncomingRecorder(
+        desktop,
+        take.id,
+        [{ participantId: view.self, stream: own }],
+        (s) => {
+          setRecordStatus({ ...s, error: s.error });
+          if (s.error) setError(s.error);
+        },
+        (e) => {
+          setError(e.message);
+          session.send({ v: 1, type: 'recording', active: false });
+        },
+        preferences.video || defaultVideo,
+      );
+      setRecordStatus({
+        state: 'Starting',
+        bytes: 0,
+        segments: 0,
+        error: undefined,
+      });
+      setElapsed(0);
+      session.send({ v: 1, type: 'recording', active: true });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function leave(skipGuestDrain = false) {
+    if (leaveBusy) return;
+    setLeaveBusy(true);
+    setLeaveError('');
+    setError('');
+    try {
+      if (
+        recordRef.current &&
+        ['armed', 'recording', 'paused', 'error', 'finalizing'].includes(
+          recordRef.current.state,
+        )
+      ) {
+        session?.send({ v: 1, type: 'recording', active: false });
+        await recordRef.current.stop();
+      }
+      if (session?.access.role === 'guest' && !skipGuestDrain)
+        await session.prepareLeave();
+      if (session?.access.role === 'host' && desktop) await desktop.stopHost();
+      session?.close();
+      sessionRef.current = undefined;
+      await microphoneRef.current?.close();
+      microphoneRef.current = undefined;
+      setVoiceStatus(undefined);
+      setRawAudio(undefined);
+      stream?.getTracks().forEach((t) => t.stop());
+      sharing?.getTracks().forEach((t) => t.stop());
+      streamRef.current = undefined;
+      setStream(undefined);
+      setSharing(undefined);
+      setSession(undefined);
+      setTalking(false);
+      pttHeld.current = false;
+      setLeaveOpen(false);
+      dismissReminder();
+      knownPeers.current.clear();
+      setView(emptyView);
+      recordRef.current = undefined;
+      setInviteOpen(false);
+      if (desktop) setInvitation(undefined);
+    } catch (e) {
+      setError(String(e));
+      setLeaveError(String(e));
+    } finally {
+      setLeaveBusy(false);
+    }
+  }
+  async function screenShare() {
+    if (!session || !stream) return;
+    const wasRecording = !!view.recording?.active;
+    if (!(await allowCaptureChange('Change screen sharing?'))) return;
+    if (
+      wasRecording &&
+      !sharing &&
+      !(await ask(
+        'Choose screen to share?',
+        'The previous take is finished. Continue to open your browser’s screen picker.',
+        'Choose screen',
+      ))
+    )
+      return;
+    try {
+      if (sharing) {
+        sharing.getTracks().forEach((t) => t.stop());
+        setSharing(undefined);
+        const camera = stream.getVideoTracks()[0];
+        if (camera) await session.replaceTrack(camera);
+        return;
+      }
+      const screen = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+      const track = screen.getVideoTracks()[0];
+      track.onended = () => {
+        setSharing(undefined);
+        const camera = streamRef.current?.getVideoTracks()[0];
+        if (camera) void sessionRef.current?.replaceTrack(camera);
+      };
+      await session.replaceTrack(track);
+      setSharing(screen);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+  async function probe() {
+    try {
+      const result = await desktop!.probeEndpoint(
+        session!.access.guestUrl || session!.access.endpoint!,
+        session!.access.id,
+      );
+      setNetwork(result.message);
+      setNotice(
+        result.httpReachable && result.webSocketReachable
+          ? 'HTTP and WebSocket checks succeeded. External reachability remains unverified.'
+          : result.message,
+      );
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+  function useInvitation() {
+    try {
+      const url = new URL(joinLink);
+      const params = new URLSearchParams(url.hash.slice(1));
+      const id = params.get('room'),
+        token = params.get('invite'),
+        endpoint = new URL(params.get('signal') || url.origin);
+      if (
+        (endpoint.protocol !== 'https:' &&
+          !(
+            endpoint.protocol === 'http:' &&
+            ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)
+          )) ||
+        endpoint.username ||
+        endpoint.password ||
+        endpoint.pathname !== '/' ||
+        !id ||
+        !token ||
+        !/^[a-f0-9-]{36}$/.test(id) ||
+        !/^[a-f0-9]{64}$/.test(token)
+      )
+        throw new Error('Invalid studio invitation');
+      setInvitation({ id, token, role: 'guest', endpoint: endpoint.origin });
+      setJoinMode(false);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+  const nativeHost = desktop && session?.access.role === 'host';
+  const active = !!view.recording?.active;
+  const paused = !!view.recording?.paused;
+  const admitted = view.peers.filter((p) => p.participant.admitted);
+  const ready =
+    !voiceStatus?.inputEnded &&
+    !voiceStatus?.suspended &&
+    admitted.length > 0 &&
+    admitted.every((p) => p.state === 'connected' && p.participant.consent);
+  const previewStream = useMemo(
+    () =>
+      sharing
+        ? new MediaStream([
+            ...(stream?.getAudioTracks() || []),
+            ...sharing.getVideoTracks(),
+          ])
+        : stream,
+    [sharing, stream],
+  );
+  return (
+    <main
+      className={`studio-app ${session?.access.role === 'guest' ? 'guest-meeting' : ''} ${invitation && !session ? 'guest-prejoin' : ''} ${participantsOpen ? 'participants-open' : ''}`}
+    >
+      {confirmation}
+      {backups.count > 0 && (
+        <div className="compile-strip" role="status">
+          {backups.count} recording packages pending on this device ·{' '}
+          {(backups.bytes / 1024 ** 2).toFixed(1)} MiB of 128 MiB. Keep this
+          page open until saved on host.
+          <button
+            onClick={() =>
+              void downloadPendingPackages().catch((error) =>
+                setError(String(error)),
+              )
+            }
+          >
+            Download recording backup
+          </button>
+        </div>
+      )}
+      <header className="app-header">
+        <a
+          className="brand"
+          href={session ? undefined : import.meta.env.BASE_URL}
+        >
+          <span className="brand-mark">
+            <Radio size={20} />
+          </span>
+          {product.name}
+        </a>
+        <div className="header-center">
+          {session ? (
+            <>
+              <span className={`live-dot ${active && !paused ? 'red' : ''}`} />
+              <span>{preferences.title || 'Studio'}</span>
+              {active && (
+                <span
+                  className={`recording-chip ${paused ? 'paused' : ''}`}
+                  role="status"
+                >
+                  {paused ? 'PAUSED' : 'RECORDING · RETAINED BY HOST'}
+                  {nativeHost && <b>{clock(elapsed)}</b>}
+                </span>
+              )}
+            </>
+          ) : null}
+        </div>
+        <div className="header-actions">
+          {session?.access.role === 'guest' && (
+            <IconButton
+              label="Participants"
+              aria-expanded={participantsOpen}
+              className={participantsOpen ? 'selected' : ''}
+              onClick={() => setParticipantsOpen(!participantsOpen)}
+            >
+              <Users size={20} />
+            </IconButton>
+          )}
+          {session?.access.role === 'host' && (
+            <button className="invite-button" onClick={() => void copyInvite()}>
+              <UserPlus size={16} /> Invite
+            </button>
+          )}
+          {nativeHost && (
+            <IconButton
+              label="OBS director"
+              className={view.obsActive ? 'obs-active' : ''}
+              onClick={() => setObsOpen(true)}
+            >
+              <MonitorPlay size={19} />
+              {view.obsActive && (
+                <span
+                  className="obs-active-dot"
+                  role="status"
+                  aria-label="OBS output active"
+                />
+              )}
+            </IconButton>
+          )}
+          <IconButton label="Settings" onClick={() => setSettingsOpen(true)}>
+            <Settings2 size={19} />
+          </IconButton>
+        </div>
+      </header>
+      {(error || view.error || initialInvite.error) && (
+        <div className="alert-bar" role="alert">
+          <span>{error || view.error || initialInvite.error}</span>
+          <IconButton label="Dismiss error" onClick={() => setError('')}>
+            <X size={16} />
+          </IconButton>
+        </div>
+      )}
+      {(voiceStatus?.warning || voiceStatus?.suspended) && (
+        <div className="alert-bar" role="alert">
+          {voiceStatus.suspended
+            ? 'Microphone audio is suspended. Resume audio before continuing.'
+            : voiceStatus.warning}
+          {voiceStatus.suspended && (
+            <button
+              className="secondary"
+              onClick={() =>
+                void microphoneRef.current?.context
+                  .resume()
+                  .catch((e) => setError(String(e)))
+              }
+            >
+              Resume audio
+            </button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <div className="toast" role="status">
+          {notice}
+          <IconButton label="Dismiss notice" onClick={() => setNotice('')}>
+            <X size={14} />
+          </IconButton>
+        </div>
+      )}
+      <div className={`workspace ${!session ? 'lobby' : ''}`}>
+        <section className="stage">
+          <div className="stage-heading">
+            <div>
+              <h1>{session ? 'Studio' : 'Preview'}</h1>
+            </div>
+            <span className="status-pill">
+              <span
+                className={`live-dot ${view.status === 'In studio' ? 'green' : ''}`}
+              />
+              {view.status === 'Preflight' ? 'Preflight' : view.status}
+            </span>
+          </div>
+          <div className="grid">
+            <Tile
+              stream={previewStream}
+              name={preferences.name || fallbackName}
+              local
+              status={microphoneOff ? 'Microphone off' : 'Devices ready'}
+            />
+            {admitted
+              .filter(() => ['In studio', 'Reconnecting'].includes(view.status))
+              .map((p) => (
+                <Tile
+                  key={p.participant.id}
+                  stream={p.stream}
+                  name={p.participant.name}
+                  status={
+                    p.state === 'connected' &&
+                    p.stats?.route?.startsWith('host relay')
+                      ? 'Connected · host relay'
+                      : p.state
+                  }
+                  stats={p.stats}
+                  volume={deafened ? 0 : (volumes[p.participant.id] ?? 1)}
+                  onVolume={(value) =>
+                    setVolumes({ ...volumes, [p.participant.id]: value })
+                  }
+                  speakerId={preferences.speakerId}
+                />
+              ))}
+          </div>
+          {stream && (
+            <div className="control-dock">
+              <div className="call-controls">
+                {session && (
+                  <IconButton
+                    label={deafened ? 'Undeafen' : 'Deafen'}
+                    aria-pressed={deafened}
+                    onClick={() => {
+                      resumeListening();
+                      setDeafened(!deafened);
+                    }}
+                  >
+                    {deafened ? (
+                      <HeadphoneOff size={21} />
+                    ) : (
+                      <Headphones size={21} />
+                    )}
+                  </IconButton>
+                )}
+                <IconButton
+                  label={
+                    !media.hasAudio
+                      ? 'Enable microphone'
+                      : microphoneOff
+                        ? 'Unmute microphone'
+                        : 'Mute microphone'
+                  }
+                  className={microphoneOff ? 'off' : ''}
+                  aria-pressed={microphoneOff}
+                  onClick={() => {
+                    if (!media.hasAudio) {
+                      void preview('audio');
+                      return;
+                    }
+                    setMicrophoneMuted(!microphoneOff);
+                  }}
+                >
+                  {microphoneOff ? <MicOff size={21} /> : <Mic size={21} />}
+                </IconButton>
+                {(!preferences.audioOnly || session) && (
+                  <IconButton
+                    label={
+                      !media.hasVideo
+                        ? 'Enable camera'
+                        : videoOff
+                          ? 'Turn camera on'
+                          : 'Turn camera off'
+                    }
+                    className={videoOff ? 'off' : ''}
+                    aria-pressed={videoOff}
+                    onClick={() => {
+                      if (!media.hasVideo) {
+                        void preview('video');
+                        return;
+                      }
+                      stream
+                        .getVideoTracks()
+                        .forEach((t) => (t.enabled = videoOff));
+                      session?.setRecordingVideoEnabled(videoOff);
+                      recordRef.current?.setVideoEnabled(videoOff);
+                      setCameraOff(!videoOff);
+                    }}
+                  >
+                    {videoOff ? <VideoOff size={21} /> : <Video size={21} />}
+                  </IconButton>
+                )}
+                <IconButton
+                  label="Device settings"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  <Settings2 size={20} />
+                </IconButton>
+                {session &&
+                  typeof navigator.mediaDevices?.getDisplayMedia ===
+                    'function' && (
+                    <IconButton
+                      label={sharing ? 'Stop screen sharing' : 'Share screen'}
+                      disabled={busy}
+                      className={sharing ? 'selected' : ''}
+                      onClick={() => void screenShare()}
+                    >
+                      <MonitorUp size={20} />
+                    </IconButton>
+                  )}
+              </div>
+              {session && (
+                <IconButton
+                  label="Leave studio"
+                  className="leave"
+                  onClick={() => {
+                    setLeaveError('');
+                    setLeaveOpen(true);
+                  }}
+                >
+                  <LogOut size={20} />
+                </IconButton>
+              )}
+            </div>
+          )}
+          {nativeHost && (
+            <div className="recording-deck">
+              <div className="recording-summary">
+                <span
+                  className={`record-light ${active ? (paused ? 'paused' : 'on') : ''}`}
+                />
+                <div>
+                  <strong>
+                    {active
+                      ? paused
+                        ? 'Recording paused'
+                        : 'Recording in progress'
+                      : recordStatus.state === 'Saved to the host folder'
+                        ? 'Take saved'
+                        : recordStatus.state ===
+                            'Recording incomplete; recover persisted segments'
+                          ? 'Take incomplete · saved packages preserved'
+                          : recordStatus.state === 'Saving failed; retry'
+                            ? 'Saving failed · retry available'
+                            : recordStatus.state === 'Finalizing'
+                              ? 'Finalizing packages'
+                              : 'Ready to record'}
+                  </strong>
+                  <small>
+                    {active
+                      ? `${clock(elapsed)} · ${(recordStatus.bytes / 1024 ** 2).toFixed(1)} MiB saved`
+                      : recordStatus.segments
+                        ? `${recordStatus.segments} packages · ${(recordStatus.bytes / 1024 ** 2).toFixed(1)} MiB saved`
+                        : ready
+                          ? 'Everyone is ready'
+                          : 'Waiting for connected guests and consent'}
+                  </small>
+                </div>
+              </div>
+              <div className="recording-buttons">
+                {recordStatus.state === 'Saving failed; retry' && (
+                  <button
+                    onClick={() =>
+                      void recordRef.current
+                        ?.stop()
+                        .catch((error) => setError(String(error)))
+                    }
+                  >
+                    Retry saving take
+                  </button>
+                )}
+                <IconButton
+                  label="Start recording"
+                  className="record-button"
+                  disabled={
+                    busy ||
+                    active ||
+                    !ready ||
+                    recordStatus.state === 'Finalizing' ||
+                    recordStatus.state === 'Saving failed; retry'
+                  }
+                  onClick={() => void startRecording()}
+                >
+                  <Circle size={23} fill="currentColor" />
+                </IconButton>
+                <IconButton
+                  label={paused ? 'Resume recording' : 'Pause recording'}
+                  disabled={!active}
+                  onClick={() =>
+                    session.send({
+                      v: 1,
+                      type: 'recording',
+                      active: true,
+                      paused: !paused,
+                    })
+                  }
+                >
+                  {paused ? <Play size={20} /> : <Pause size={20} />}
+                </IconButton>
+                <IconButton
+                  label="Stop recording"
+                  disabled={!active}
+                  onClick={() =>
+                    session.send({ v: 1, type: 'recording', active: false })
+                  }
+                >
+                  <Square size={19} fill="currentColor" />
+                </IconButton>
+                <span className="control-divider" />
+                <IconButton
+                  label="Add marker"
+                  disabled={!active}
+                  onClick={() =>
+                    void recordRef.current
+                      ?.marker('Marker ' + clock(elapsed))
+                      .then(() => setNotice('Marker added'))
+                      .catch((e) => setError(String(e)))
+                  }
+                >
+                  <Bookmark size={20} />
+                </IconButton>
+                {lastTake && !active && (
+                  <IconButton
+                    label="Compile recordings"
+                    disabled={compilation.state === 'running'}
+                    onClick={() => void compile(lastTake)}
+                  >
+                    {compilation.state === 'running' ? (
+                      <LoaderCircle className="spin" size={20} />
+                    ) : (
+                      <HardDrive size={20} />
+                    )}
+                  </IconButton>
+                )}
+              </div>
+            </div>
+          )}
+          {session?.access.role === 'guest' &&
+            active &&
+            !view.selfConsent &&
+            view.status !== 'In studio' && (
+              <RecordingConsent
+                onAccept={() =>
+                  session.send({ v: 1, type: 'consent', allow: true })
+                }
+                onLeave={() => void leave()}
+              />
+            )}
+          {consentPrompt &&
+            session?.access.role === 'guest' &&
+            !view.selfConsent &&
+            !(active && view.status !== 'In studio') && (
+              <RecordingConsent
+                recording={active}
+                onAccept={() => {
+                  session.send({ v: 1, type: 'consent', allow: true });
+                  dismissReminder();
+                }}
+                onLeave={() => {
+                  dismissReminder();
+                  setLeaveOpen(true);
+                }}
+              />
+            )}
+          {view.obsActive && session?.access.role === 'guest' && (
+            <div className="obs-output-notice">
+              <strong>OBS output is enabled</strong>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={view.obsConsent === true}
+                  onChange={(e) =>
+                    session.send({
+                      v: 1,
+                      type: 'obs-consent',
+                      allow: e.target.checked,
+                    })
+                  }
+                />{' '}
+                Allow my live audio and video in OBS
+              </label>
+              <small>
+                The host may record or broadcast this feed in OBS independently
+                of the studio recording controls. You can withdraw this
+                permission at any time.
+              </small>
+            </div>
+          )}
+          {view.recordingUpload && (
+            <div className="compile-strip" role="status">
+              {view.recordingUpload}
+              {view.pendingPackages
+                ? ` · ${view.pendingPackages} packages pending`
+                : ''}
+            </div>
+          )}
+          {session?.access.role === 'guest' && (
+            <button
+              className="link-button"
+              onClick={() =>
+                void downloadPendingPackages()
+                  .then((found) => {
+                    if (!found)
+                      setNotice(
+                        'No pending recording packages on this device.',
+                      );
+                  })
+                  .catch((e) => setError(String(e)))
+              }
+            >
+              Download pending packages
+            </button>
+          )}
+          {session?.access.role === 'guest' && view.recording !== undefined && (
+            <div className="consent-panel">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={view.selfConsent === true}
+                  onChange={(e) => {
+                    if (!e.target.checked) {
+                      microphoneRef.current?.setEnabled(false);
+                      stream?.getTracks().forEach((t) => (t.enabled = false));
+                      setMuted(true);
+                      setCameraOff(true);
+                    }
+                    session.send({
+                      v: 1,
+                      type: 'consent',
+                      allow: e.target.checked,
+                    });
+                  }}
+                />
+                <span>
+                  Allow the host to record my call audio and video
+                  <small>
+                    Saved on the host’s computer. You can withdraw consent at
+                    any time.
+                  </small>
+                </span>
+              </label>
+            </div>
+          )}
+          {compilation.state === 'running' && (
+            <div className="compile-strip" role="status">
+              <LoaderCircle className="spin" size={16} />
+              {compilation.message} · {compilation.completed}/
+              {compilation.total}
+              <button onClick={() => void desktop!.cancelCompile()}>
+                Cancel
+              </button>
+            </div>
+          )}
+        </section>
+        {participantsOpen && session?.access.role === 'guest' && (
+          <button
+            className="participants-backdrop"
+            aria-label="Close participants panel"
+            onClick={() => setParticipantsOpen(false)}
+          />
+        )}
+        <aside
+          className="sidebar"
+          aria-label={
+            session?.access.role === 'guest'
+              ? 'Participants panel'
+              : 'Studio setup'
+          }
+        >
+          {session?.access.role === 'guest' && (
+            <div className="guest-panel-heading">
+              <h2>People</h2>
+              <IconButton
+                label="Close participants"
+                onClick={() => setParticipantsOpen(false)}
+              >
+                <X size={20} />
+              </IconButton>
+            </div>
+          )}
+          {!session ? (
+            <>
+              <h2>{invitation ? 'Join studio' : 'Studio setup'}</h2>
+              {desktop && !invitation && (
+                <div className="segmented">
+                  <button
+                    className={!joinMode ? 'selected' : ''}
+                    onClick={() => setJoinMode(false)}
+                  >
+                    Host a studio
+                  </button>
+                  <button
+                    className={joinMode ? 'selected' : ''}
+                    onClick={() => setJoinMode(true)}
+                  >
+                    Join a studio
+                  </button>
+                </div>
+              )}
+              {joinMode ? (
+                <>
+                  <label>
+                    Studio invitation URL
+                    <input
+                      type="url"
+                      placeholder="Paste your invitation"
+                      value={joinLink}
+                      onChange={(e) => setJoinLink(e.target.value)}
+                    />
+                  </label>
+                  <button className="primary" onClick={useInvitation}>
+                    Use invitation
+                  </button>
+                </>
+              ) : (
+                <>
+                  <label>
+                    Display name
+                    <input
+                      disabled={!hydrated}
+                      autoComplete="nickname"
+                      maxLength={60}
+                      placeholder={fallbackName}
+                      value={preferences.name}
+                      onChange={(e) =>
+                        setPreferences({ ...preferences, name: e.target.value })
+                      }
+                    />
+                  </label>
+                  {desktop && !invitation && (
+                    <label>
+                      Session title
+                      <input
+                        maxLength={120}
+                        value={preferences.title}
+                        onChange={(e) =>
+                          setPreferences({
+                            ...preferences,
+                            title: e.target.value,
+                          })
+                        }
+                      />
+                    </label>
+                  )}
+                  <label className="switch-row">
+                    Audio only
+                    <input
+                      type="checkbox"
+                      checked={preferences.audioOnly}
+                      onChange={(e) =>
+                        setPreferences({
+                          ...preferences,
+                          audioOnly: e.target.checked,
+                        })
+                      }
+                    />
+                  </label>
+                  <button
+                    className={`device-enable ${media.audio || media.video ? 'configured' : ''}`}
+                    disabled={busy}
+                    onClick={() => void preview()}
+                  >
+                    {stream ? <Check size={18} /> : <Video size={18} />}
+                    <span>
+                      {media.audio || media.video
+                        ? 'Configure devices'
+                        : 'Enable microphone & camera'}
+                    </span>
+                  </button>
+                  {desktop && !invitation && (
+                    <button
+                      className="destination-row"
+                      disabled={busy}
+                      onClick={() => void chooseFolder()}
+                    >
+                      <FolderOpen size={18} />
+                      <span>
+                        {destination
+                          ? destination.split(/[\\/]/).at(-1)
+                          : 'Choose recording folder'}
+                      </span>
+                      <MoreHorizontal size={16} />
+                    </button>
+                  )}
+                  <button
+                    className="primary join-button"
+                    disabled={
+                      !hydrated ||
+                      busy ||
+                      (!invitation && !desktop && !communityHosting)
+                    }
+                    onClick={() => void enter()}
+                  >
+                    {entering ? (
+                      <>
+                        <LoaderCircle className="spin" size={18} /> Opening
+                        studio…
+                      </>
+                    ) : (
+                      <>
+                        {invitation ? 'Join studio' : 'Create studio'}
+                        <ArrowUpRight size={18} />
+                      </>
+                    )}
+                  </button>
+                  {!desktop && !communityHosting && !invitation && (
+                    <p className="muted">
+                      Open an invitation to join. Hosting requires the desktop
+                      app.
+                    </p>
+                  )}
+                  <button
+                    className="link-button settings-link"
+                    onClick={() => setSettingsOpen(true)}
+                  >
+                    <Settings2 size={15} /> Devices & studio settings
+                  </button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <label>
+                Display name
+                <input
+                  maxLength={60}
+                  value={preferences.name}
+                  placeholder={fallbackName}
+                  onChange={(e) =>
+                    setPreferences({ ...preferences, name: e.target.value })
+                  }
+                  onBlur={() => {
+                    const name = preferences.name.trim() || fallbackName;
+                    setPreferences({ ...preferences, name });
+                    session.send({ v: 1, type: 'rename', name });
+                  }}
+                />
+              </label>
+              {session.access.role === 'host' && (
+                <>
+                  <label className="switch-row">
+                    Auto-admit guests
+                    <input
+                      type="checkbox"
+                      checked={!!view.autoAdmit}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setPreferences({ ...preferences, autoAdmit: enabled });
+                        session.send({ v: 1, type: 'auto-admit', enabled });
+                      }}
+                    />
+                  </label>
+                  {view.peers.some((peer) => !peer.participant.admitted) && (
+                    <div className="waiting-badge" role="status">
+                      {
+                        view.peers.filter((peer) => !peer.participant.admitted)
+                          .length
+                      }{' '}
+                      waiting to join
+                    </div>
+                  )}
+                  {view.peers.some((peer) => !peer.participant.consent) && (
+                    <button
+                      disabled={reminderCooling}
+                      onClick={() => {
+                        session.send({ v: 1, type: 'remind-consent' });
+                        setReminderCooling(true);
+                      }}
+                    >
+                      <Bell size={15} /> Request recording consent
+                    </button>
+                  )}
+                </>
+              )}
+              <div className="sidebar-heading">
+                <h2>
+                  <Users size={18} /> Participants{' '}
+                  <span>{view.peers.length + 1}</span>
+                </h2>
+                {session.access.role === 'host' && (
+                  <IconButton
+                    label={view.locked ? 'Unlock room' : 'Lock room'}
+                    aria-pressed={view.locked}
+                    onClick={() =>
+                      session.send({ v: 1, type: 'lock', locked: !view.locked })
+                    }
+                  >
+                    {view.locked ? (
+                      <LockKeyhole size={17} />
+                    ) : (
+                      <Unlock size={17} />
+                    )}
+                  </IconButton>
+                )}
+              </div>
+              <div className="participant">
+                <span className="avatar">
+                  {preferences.name[0]?.toUpperCase()}
+                </span>
+                <div>
+                  <strong>{preferences.name}</strong>
+                  <small>
+                    {session.access.role === 'host' ? 'Host · You' : 'You'}
+                  </small>
+                </div>
+                <span className="participant-status">
+                  {microphoneOff ? <MicOff size={14} /> : <Mic size={14} />}
+                </span>
+              </div>
+              {view.peers.map((p) => (
+                <div className="participant" key={p.participant.id}>
+                  <span className="avatar">
+                    {p.participant.name[0]?.toUpperCase()}
+                  </span>
+                  <div>
+                    <strong>{p.participant.name}</strong>
+                    <small>
+                      {!p.participant.admitted
+                        ? 'Waiting for admission'
+                        : p.participant.consent === false
+                          ? 'Consent needed'
+                          : p.state}
+                    </small>
+                  </div>
+                  {session.access.role === 'host' && (
+                    <div className="participant-actions">
+                      {!p.participant.admitted && (
+                        <IconButton
+                          label="Admit"
+                          disabled={active && !p.participant.consent}
+                          onClick={() =>
+                            session.send({
+                              v: 1,
+                              type: 'admit',
+                              peer: p.participant.id,
+                            })
+                          }
+                        >
+                          <Check size={17} />
+                        </IconButton>
+                      )}
+                      {!p.participant.consent && (
+                        <IconButton
+                          label={`Remind ${p.participant.name} about consent`}
+                          onClick={() =>
+                            session.send({
+                              v: 1,
+                              type: 'remind-consent',
+                              peer: p.participant.id,
+                            })
+                          }
+                        >
+                          <Bell size={16} />
+                        </IconButton>
+                      )}
+                      <IconButton
+                        label={`Remove ${p.participant.name}`}
+                        onClick={() =>
+                          session.send({
+                            v: 1,
+                            type: 'remove',
+                            peer: p.participant.id,
+                          })
+                        }
+                      >
+                        <UserX size={16} />
+                      </IconButton>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {session.access.role === 'host' && (
+                <button className="add-guest" onClick={() => void copyInvite()}>
+                  <UserPlus size={17} /> Invite a guest
+                </button>
+              )}
+              {inviteOpen && (
+                <div className="invite-panel">
+                  <div className="panel-title">
+                    <strong>Guest invitation</strong>
+                    <IconButton
+                      label="Close invitation"
+                      onClick={() => setInviteOpen(false)}
+                    >
+                      <X size={14} />
+                    </IconButton>
+                  </div>
+                  <textarea
+                    readOnly
+                    aria-label="Guest invitation"
+                    value={inviteText}
+                    onFocus={(e) => e.target.select()}
+                  />
+                  <button onClick={() => void copyInvite()}>
+                    {copied ? <Check size={15} /> : <Copy size={15} />}{' '}
+                    {copied ? 'Copied' : 'Copy guest invitation'}
+                  </button>
+                </div>
+              )}
+              {view.activity?.length ? (
+                <details className="session-activity">
+                  <summary>Session activity</summary>
+                  <ol>
+                    {view.activity.slice(-15).map((event, i) => (
+                      <li key={i}>{event}</li>
+                    ))}
+                  </ol>
+                </details>
+              ) : null}
+              {nativeHost && (
+                <div className="session-details">
+                  <span className="eyebrow">SESSION</span>
+                  <div>
+                    <HardDrive size={15} />
+                    <span>
+                      {destination.split(/[\\/]/).at(-1) || 'Recording folder'}
+                    </span>
+                    <IconButton
+                      label="Open recording folder"
+                      onClick={() => void desktop.openFolder()}
+                    >
+                      <FolderOpen size={16} />
+                    </IconButton>
+                  </div>
+                  <div>
+                    <Link size={15} />
+                    <span title={network}>
+                      {session.access.guestUrl?.startsWith('https:')
+                        ? 'HTTPS invitation'
+                        : 'Local invitation'}
+                    </span>
+                    <IconButton
+                      label="Check configured endpoint"
+                      onClick={() => void probe()}
+                    >
+                      <Radio size={16} />
+                    </IconButton>
+                  </div>
+                  <p className="compact-note">
+                    Local source tracks · Host storage
+                  </p>
+                </div>
+              )}
+            </>
+          )}
+        </aside>
+      </div>
+      <footer className="app-footer">
+        <span>
+          {product.name}
+          {appVersion ? ` ${appVersion}` : ''}
+        </span>
+      </footer>
+      {session && leaveOpen && (
+        <ConfirmLeave
+          host={session.access.role === 'host'}
+          recording={!!view.recording?.active}
+          pending={view.pendingPackages || 0}
+          busy={leaveBusy}
+          error={leaveError}
+          onCancel={() => setLeaveOpen(false)}
+          onConfirm={() => void leave()}
+          onBackupLeave={
+            session?.access.role === 'guest'
+              ? () => {
+                  void (async () => {
+                    if (
+                      !(await ask(
+                        'Leave with pending uploads?',
+                        'Some packages have not reached the host. A backup download will be requested before leaving. Keep the downloaded .ospack file and this browser’s site data; automatic old-upload resumption after rejoining is not available.',
+                        'Download backup and leave',
+                      ))
+                    )
+                      return;
+                    try {
+                      await downloadPendingPackages();
+                      await leave(true);
+                    } catch (error) {
+                      setLeaveError(String(error));
+                    }
+                  })();
+                }
+              : undefined
+          }
+        />
+      )}
+      {nativeHost && session && (
+        <ObsMode
+          session={session}
+          view={view}
+          open={obsOpen}
+          onClose={() => setObsOpen(false)}
+          preferences={preferences}
+          onChange={setPreferences}
+          onInvite={() => {
+            setObsOpen(false);
+            void copyInvite();
+          }}
+        />
+      )}
+      <Settings
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        preferences={preferences}
+        onChange={setPreferences}
+        devices={devices}
+        destination={destination}
+        currentTakeDirectory={active ? takeDirectory : undefined}
+        availableBytes={availableBytes}
+        onChooseFolder={() => void chooseFolder()}
+        locked={taking || active}
+        rawAudio={rawAudio}
+        processedAudio={stream}
+        voiceStatus={voiceStatus}
+        sessionActive={!!session}
+        onDevice={(kind, id) => void switchDevice(kind, id)}
+        sessionId={lastTake}
+        onCompile={(id) => void compile(id)}
+        compilation={compilation}
+        onCancelCompile={() => void desktop?.cancelCompile()}
+      />
+    </main>
+  );
+}
+void loadRuntime().then(() =>
+  createRoot(document.getElementById('root')!).render(
+    new URLSearchParams(location.hash.slice(1)).has('obs') ? (
+      <ObsView />
+    ) : (
+      <App />
+    ),
+  ),
+);

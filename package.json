@@ -1,0 +1,64 @@
+{
+  "name": "open-podcast-studio",
+  "private": true,
+  "version": "0.8.0",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "dev:signaling": "wrangler dev --config apps/signaling/wrangler.jsonc --ip 127.0.0.1 --port 8787",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p apps/signaling/tsconfig.json --noEmit && tsc -p tsconfig.desktop.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "audit:licenses": "node scripts/licenses.mjs",
+    "build:desktop": "npm run build && tsc -p tsconfig.desktop.json && node scripts/desktop-build.mjs",
+    "desktop": "npm run setup:desktop && npm run setup:tools && npm run build:desktop && electron .",
+    "test:desktop": "playwright test --config playwright.desktop.config.ts",
+    "setup:desktop": "node scripts/setup-electron.mjs",
+    "package:desktop": "node scripts/package-desktop.mjs",
+    "setup:tools": "node scripts/prepare-ffmpeg.mjs",
+    "package:windows-installer": "node scripts/package-windows-installer.mjs"
+  },
+  "dependencies": {
+    "@shiguredo/rnnoise-wasm": "2025.1.5",
+    "lucide-react": "1.87.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261201.1",
+    "@electron/get": "5.0.0",
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.2",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/ws": "8.18.2",
+    "electron": "45.6.0",
+    "eslint": "10.16.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.15.0",
+    "prettier": "3.10.2",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vite": "8.4.1",
+    "vitest": "5.1.2",
+    "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "ws": "8.23.0"
+  },
+  "main": "build/desktop/apps/desktop/src/main.js"
+}
