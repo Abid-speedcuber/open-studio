@@ -35,7 +35,9 @@ async function findSigntool() {
 }
 
 export function isWindowsSigningConfigured() {
-  return Boolean(process.env.STUDIO_SIGN_COMMAND || process.env.STUDIO_CERT_FILE);
+  return Boolean(
+    process.env.STUDIO_SIGN_COMMAND || process.env.STUDIO_CERT_FILE,
+  );
 }
 
 export async function signWindowsBinary(filePath) {
@@ -65,7 +67,8 @@ export async function signWindowsBinary(filePath) {
   }
 
   const signtool = await findSigntool();
-  const timestampUrl = process.env.STUDIO_TIMESTAMP_URL || DEFAULT_TIMESTAMP_URL;
+  const timestampUrl =
+    process.env.STUDIO_TIMESTAMP_URL || DEFAULT_TIMESTAMP_URL;
   const args = [
     'sign',
     '/fd',
@@ -112,7 +115,8 @@ export async function getNsisUninstFinalizeCommand() {
   }
 
   const signtool = await findSigntool();
-  const timestampUrl = process.env.STUDIO_TIMESTAMP_URL || DEFAULT_TIMESTAMP_URL;
+  const timestampUrl =
+    process.env.STUDIO_TIMESTAMP_URL || DEFAULT_TIMESTAMP_URL;
   const parts = [
     `"${signtool}"`,
     'sign',

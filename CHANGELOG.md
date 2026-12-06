@@ -1,6 +1,7 @@
 # Changelog
 
 <!-- marjuk06 start -->
+
 ## 0.9.0 (Windows Build & Test Fixes - marjuk06)
 
 - Added `build.ps1` so Windows users can build, audit, package, and generate the NSIS installer directly from PowerShell.
@@ -10,6 +11,7 @@
 - Updated `tests/native-storage.test.ts` to use directory junctions on Windows and handle unprivileged `EPERM` symlink restrictions cleanly.
 - Added `scripts/windows-signing.mjs` and wired optional automatic code-signing hooks into `scripts/package-desktop.mjs`, `scripts/package-windows-installer.mjs`, and `scripts/windows-installer.nsi` (supports `STUDIO_SIGN_COMMAND` or `STUDIO_CERT_FILE` via `signtool.exe`, including `ffmpeg.exe`, `open-studio.exe`, `Uninstall.exe`, and the final Setup `.exe`).
 - Added `.github/workflows/release-windows.yml` to automatically build, verify, optionally sign (SignPath.io / `signtool` / Azure Trusted Signing), and publish `Open-Studio-<version>-Setup-x64.exe` on `v*` tag pushes or manual workflow dispatch.
+
 <!-- marjuk06end -->
 
 ## 0.9.0

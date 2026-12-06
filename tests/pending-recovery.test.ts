@@ -75,12 +75,8 @@ it('recovers pending guest fragments without replacing originals and refuses con
     ];
     // marjuk06 start
     const python = await findPythonCommand();
-    expect((await exec(python, args)).stdout).toContain(
-      'Recovered 1 packages',
-    );
-    expect((await exec(python, args)).stdout).toContain(
-      'Recovered 0 packages',
-    );
+    expect((await exec(python, args)).stdout).toContain('Recovered 1 packages');
+    expect((await exec(python, args)).stdout).toContain('Recovered 0 packages');
     // marjuk06end
     expect(await readFile(join(take.directory, ack.file))).toEqual(
       Buffer.from([1, 2]),

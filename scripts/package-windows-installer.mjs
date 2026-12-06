@@ -85,7 +85,9 @@ async function resolveNsisCompiler() {
       const localNsisDir = join(localAppData, 'Programs', 'NSIS');
       candidates.unshift(join(localNsisDir, 'makensis.exe'));
       try {
-        for (const entry of await readdir(localNsisDir, { withFileTypes: true })) {
+        for (const entry of await readdir(localNsisDir, {
+          withFileTypes: true,
+        })) {
           if (entry.isDirectory()) {
             candidates.unshift(join(localNsisDir, entry.name, 'makensis.exe'));
           }
