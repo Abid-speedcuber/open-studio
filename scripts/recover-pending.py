@@ -49,7 +49,11 @@ def recover(bundle, recordings, interrupted=False):
                 raise ValueError('Close the app and mark/recover this take interrupted first')
             if not any(p['id'] == meta['participantId'] for p in manifest['participants']):
                 raise ValueError('Participant was not authorized for this take')
-            filename = f"{meta['participantId']}_{meta['kind']}_{meta['sequence']:08d}.webm"
+            epoch = meta.get('epoch')
+            if epoch is not None and not re.fullmatch(r'[a-f0-9-]{36}', epoch):
+                raise ValueError('Invalid capture epoch')
+            epoch_suffix = '_' + epoch if epoch else ''
+            filename = f"{meta['participantId']}_{meta['kind']}{epoch_suffix}_{meta['sequence']:08d}.webm"
             target = directory / filename
             digest = hashlib.sha256(data).hexdigest()
             journal = directory / 'segments.jsonl'
@@ -61,7 +65,7 @@ def recover(bundle, recordings, interrupted=False):
                 if previous['sha256'] != digest or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
                     raise ValueError('Existing package differs; refusing replacement')
                 continue
-            sequences = [e['sequence'] for e in entries if e['participantId'] == meta['participantId'] and e['kind'] == meta['kind']]
+            sequences = [e['sequence'] for e in entries if e['participantId'] == meta['participantId'] and e['kind'] == meta['kind'] and e.get('epoch') == meta.get('epoch')]
             if meta['sequence'] != (max(sequences) + 1 if sequences else 0):
                 raise ValueError('Missing earlier packages; import earlier bundles first')
             if target.exists():
@@ -73,6 +77,7 @@ def recover(bundle, recordings, interrupted=False):
                     output.flush()
                     os.fsync(output.fileno())
             entry = {key: meta[key] for key in ('participantId', 'kind', 'sequence', 'startMs', 'endMs', 'mime', 'container')}
+            if epoch: entry['epoch'] = epoch
             entry.update(version=1, file=filename, bytes=len(data), sha256=digest)
             with open(journal, 'a') as output:
                 output.write(json.dumps(entry) + '\n')

@@ -21,6 +21,7 @@ export type Preferences = {
   speakerId: string;
   noiseSuppression: boolean;
   echoCancellation: boolean;
+  callAudioDefaults?: 1;
   autoGainControl: boolean;
   autoCompile: boolean;
   recordingAudio?: 'original' | 'processed';
@@ -42,7 +43,8 @@ export const defaultPreferences: Preferences = {
   cameraId: '',
   speakerId: '',
   noiseSuppression: false,
-  echoCancellation: false,
+  echoCancellation: true,
+  callAudioDefaults: 1,
   autoGainControl: false,
   autoCompile: false,
   recordingAudio: 'original',
@@ -64,6 +66,8 @@ export const defaultPreferences: Preferences = {
 };
 export function validatePreferences(v: unknown): Preferences {
   if (!isRecord(v) || !isRecord(v.host)) throw new Error('Invalid preferences');
+  if (v.callAudioDefaults !== undefined && v.callAudioDefaults !== 1)
+    throw new Error('Invalid audio defaults version');
   if (v.voice === undefined)
     v = {
       ...v,

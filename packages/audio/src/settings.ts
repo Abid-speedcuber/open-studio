@@ -71,7 +71,7 @@ export const voicePresets = [
   preset(
     'raw',
     'Raw studio microphone',
-    'No added processing. Turn off echo cancellation and automatic gain for untreated capture.',
+    'No added voice effects. Echo cancellation is separately configurable; keep it on when using speakers.',
     { ...rawVoice },
   ),
   preset(

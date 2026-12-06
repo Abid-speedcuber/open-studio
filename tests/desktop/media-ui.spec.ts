@@ -31,7 +31,11 @@ test('device acquisition keeps studio-entry text stable, raw defaults allow RNNo
               window as unknown as { releaseCapture: () => void }
             ).releaseCapture = resolve),
         );
-        return capture(constraints);
+        const stream = await capture(constraints);
+        (
+          window as unknown as { capturedAudio: MediaTrackSettings }
+        ).capturedAudio = stream.getAudioTracks()[0].getSettings();
+        return stream;
       };
     });
     await page

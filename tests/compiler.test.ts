@@ -304,3 +304,87 @@ it.skipIf(!hasFfmpeg || !hasOpenH264)(
   },
   30000,
 );
+
+it.skipIf(!hasFfmpeg)(
+  'joins complete capture epochs with a silent device-change gap and preserves originals',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'studio-epochs-'));
+    roots.push(root);
+    const source = join(root, 'audio.webm');
+    await exec('ffmpeg', [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000',
+      '-t',
+      '1',
+      '-c:a',
+      'libopus',
+      source,
+    ]);
+    const store = new RecordingStore(root),
+      participantId = randomUUID();
+    const take = await store.begin('Epoch test', [
+      { id: participantId, name: 'Guest' },
+    ]);
+    const bytes = await readFile(source);
+    for (const start of [0, 1500]) {
+      const epoch = randomUUID();
+      const split = Math.floor(bytes.length / 2);
+      for (const sequence of [0, 1])
+        await store.write({
+          sessionId: take.id,
+          participantId,
+          kind: 'audio',
+          epoch,
+          sequence,
+          container: 'webm-stream',
+          startMs: start + sequence * 500,
+          endMs: start + (sequence + 1) * 500,
+          mime: 'audio/webm;codecs=opus',
+          bytes: Uint8Array.from(
+            sequence ? bytes.subarray(split) : bytes.subarray(0, split),
+          ).buffer,
+        });
+    }
+    await store.finish();
+    const compiler = new RecordingCompiler();
+    const result = await compiler.compile(
+      root,
+      take.id,
+      process.env.STUDIO_TEST_FFMPEG || 'ffmpeg',
+    );
+    const files = await readdir(result.directory!);
+    const wav = join(
+      result.directory!,
+      files.find((file) => file.endsWith('.wav'))!,
+    );
+    const { stdout } = await exec('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'json',
+      wav,
+    ]);
+    expect(Number(JSON.parse(stdout).format.duration)).toBeGreaterThan(2.4);
+    expect(Number(JSON.parse(stdout).format.duration)).toBeLessThan(2.7);
+    const report = JSON.parse(
+      await readFile(join(result.directory!, 'export-report.json'), 'utf8'),
+    );
+    expect(report.gaps).toContainEqual({
+      participantId,
+      kind: 'audio',
+      startMs: 1000,
+      endMs: 1500,
+    });
+    expect((await store.recover())[0]).toMatchObject({
+      validSegments: 4,
+      problems: [],
+    });
+  },
+  20000,
+);

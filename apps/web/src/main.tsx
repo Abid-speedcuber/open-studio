@@ -89,6 +89,7 @@ function App() {
   const [stream, setStream] = useState<MediaStream>();
   const [rawAudio, setRawAudio] = useState<MediaStream>();
   const streamRef = useRef<MediaStream | undefined>(undefined);
+  const captureVersion = useRef(0);
   const microphoneRef = useRef<MicrophoneEngine | undefined>(undefined);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -104,6 +105,7 @@ function App() {
   const [reminderCooling, setReminderCooling] = useState(false);
   const [talking, setTalking] = useState(false);
   const knownPeers = useRef(new Map<string, string>());
+  const trackAlerts = useRef(new Set<string>());
   const pttHeld = useRef(false);
   const [initialInvite] = useState(() => {
     try {
@@ -128,7 +130,9 @@ function App() {
 
   const [cameraOff, setCameraOff] = useState(false);
   const media = useMediaState(stream);
-  const microphoneOff = !media.audio || effectiveMuted;
+  const microphoneAvailable = media.hasAudio && !voiceStatus?.inputEnded;
+  const microphoneOff =
+    !media.audio || effectiveMuted || !!voiceStatus?.inputEnded;
   const videoOff = !media.video || cameraOff;
   const [copied, setCopied] = useState(false);
   const [inviteText, setInviteText] = useState('');
@@ -152,6 +156,7 @@ function App() {
     message: '',
   });
   const [sharing, setSharing] = useState<MediaStream>();
+  const sharingRef = useRef<MediaStream | undefined>(undefined);
   const [notice, setNotice] = useState('');
   const compile = useCallback(
     async (id: string) => {
@@ -299,14 +304,22 @@ function App() {
       else recorder.start();
     } else if (['recording', 'paused', 'error'].includes(recorder.state))
       void recorder
-        .stop()
+        .stop(
+          view.recording?.interrupted
+            ? view.recording.stopReason || 'Recording interrupted'
+            : undefined,
+        )
         .then(() => {
+          if (view.recording?.stopReason)
+            setNotice('Recording stopped: ' + view.recording.stopReason);
           if (preferences.autoCompile && lastTake) void compile(lastTake);
         })
         .catch((e) => setError(String(e)));
   }, [
     view.recording?.active,
     view.recording?.paused,
+    view.recording?.stopReason,
+    view.recording?.interrupted,
     preferences.autoCompile,
     lastTake,
     compile,
@@ -351,6 +364,34 @@ function App() {
       clearInterval(timer);
     };
   }, [desktop, session, preferences.host.connectionMode]);
+  useEffect(() => {
+    const current = new Set<string>();
+    if (session?.access.role === 'host')
+      for (const peer of view.peers) {
+        const type = peer.participant.exclusionRequested
+          ? 'request'
+          : peer.participant.recordingIssue
+            ? 'issue'
+            : peer.participant.recordingStalled
+              ? 'stalled'
+              : '';
+        if (!type) continue;
+        const key = peer.participant.id + ':' + type;
+        current.add(key);
+        if (!trackAlerts.current.has(key)) {
+          setNotice(
+            peer.participant.name +
+              (type === 'request'
+                ? ' requests recording exclusion'
+                : type === 'stalled'
+                  ? ' has no new recording packages arriving'
+                  : ' has an interrupted recording track'),
+          );
+          notifyTone(preferences.notificationVolume ?? 0.35);
+        }
+      }
+    trackAlerts.current = current;
+  }, [view.peers, session, preferences.notificationVolume]);
   function setMicrophoneMuted(value: boolean) {
     microphoneRef.current?.setEnabled(!value);
     streamRef.current?.getAudioTracks().forEach((track) => {
@@ -498,35 +539,51 @@ function App() {
       }),
     [desktop, session],
   );
+  function ownRecordingStream() {
+    const stream = streamRef.current;
+    const raw = microphoneRef.current?.inputTrack;
+    const video =
+      sharingRef.current
+        ?.getVideoTracks()
+        .find((track) => track.readyState === 'live') ||
+      stream?.getVideoTracks().find((track) => track.readyState === 'live');
+    return new MediaStream([
+      ...(preferences.recordingAudio === 'processed'
+        ? stream?.getAudioTracks() || []
+        : raw
+          ? [raw]
+          : stream?.getAudioTracks() || []),
+      ...(video ? [video] : []),
+    ]);
+  }
+  async function resumeCapture() {
+    if (session?.access.role === 'host' && recordRef.current)
+      await recordRef.current.endCaptureChange([
+        { participantId: view.self, stream: ownRecordingStream() },
+      ]);
+    else await session?.endCaptureChange();
+  }
   async function allowCaptureChange(label: string) {
     if (!view.recording?.active) return true;
     if (
       !(await ask(
         label,
-        'This finishes the current take for everyone before changing capture. Saved packages are kept and the call stays connected. Start a new take afterward; guests must approve recording again if they withdrew consent.',
-        'Finish take and continue',
+        'Only your track may briefly pause while devices change. The host’s take and everyone else’s recording keep running.',
+        'Change capture',
       ))
     )
       return false;
-    setBusy(true);
-    try {
-      if (session?.access.role === 'host' && recordRef.current) {
-        session.send({ v: 1, type: 'recording', active: false });
-        await recordRef.current.stop();
-      } else await session?.finishCaptureChange();
-      setNotice(
-        'Previous take finished. Change capture, then start a new take when everyone is ready.',
-      );
-      return true;
-    } catch (error) {
-      setError(String(error));
-      return false;
-    } finally {
-      setBusy(false);
-    }
+    return true;
+  }
+  async function beginCaptureChange() {
+    if (!view.recording?.active) return;
+    if (session?.access.role === 'host')
+      await recordRef.current?.beginCaptureChange();
+    else await session?.beginCaptureChange();
   }
   async function preview(kind: 'audio' | 'video' | 'both' = 'both') {
     if (!(await allowCaptureChange('Change capture devices?'))) return;
+    const version = ++captureVersion.current;
     setBusy(true);
     setError('');
     let input: MediaStream | undefined,
@@ -569,6 +626,8 @@ function App() {
             }
           : false,
       });
+      if (version !== captureVersion.current)
+        throw new Error('Capture request cancelled');
       if (wantAudio) {
         const { MicrophoneEngine } =
           await import('../../../packages/audio/src/engine');
@@ -583,6 +642,7 @@ function App() {
                   v: 1,
                   type: 'consent',
                   allow: false,
+                  cause: 'capture-error',
                 });
               else if (
                 recordRef.current &&
@@ -590,9 +650,11 @@ function App() {
                   recordRef.current.state,
                 )
               )
-                void recordRef.current
-                  .abort(new Error('Host microphone disconnected'))
-                  .catch((e) => setError(String(e)));
+                recordRef.current.captureFailed(
+                  new Error(
+                    'Host microphone disconnected; other tracks continue',
+                  ),
+                );
             }
           },
           captureContext,
@@ -602,6 +664,9 @@ function App() {
           autoGainControl: preferences.autoGainControl,
         });
       }
+      if (version !== captureVersion.current)
+        throw new Error('Capture request cancelled');
+      await beginCaptureChange();
       const previousTracks = streamRef.current?.getTracks() || [];
       const added = [
         ...(microphone?.stream.getAudioTracks() || []),
@@ -635,6 +700,7 @@ function App() {
       input?.getTracks().forEach((t) => t.stop());
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      await resumeCapture().catch((error) => setError(String(error)));
       setBusy(false);
     }
   }
@@ -721,6 +787,7 @@ function App() {
       await preview(kind);
       return;
     }
+    const version = ++captureVersion.current;
     let next: MediaStream | undefined;
     try {
       next = await navigator.mediaDevices.getUserMedia(
@@ -746,6 +813,9 @@ function App() {
               },
             },
       );
+      if (version !== captureVersion.current)
+        throw new Error('Capture request cancelled');
+      await beginCaptureChange();
       const track = next.getTracks()[0];
       track.enabled = kind === 'audio' ? !muted : !cameraOff;
       if (kind === 'audio' && microphoneRef.current) {
@@ -779,6 +849,8 @@ function App() {
     } catch (e) {
       next?.getTracks().forEach((t) => t.stop());
       setError(String(e));
+    } finally {
+      await resumeCapture().catch((error) => setError(String(error)));
     }
   }
   async function copyInvite() {
@@ -806,14 +878,14 @@ function App() {
     setBusy(true);
     setError('');
     try {
-      const peers = view.peers.filter((p) => p.participant.admitted);
-      if (
-        !peers.length ||
-        peers.some(
-          (p) => !p.participant.consent || !p.stream || p.state !== 'connected',
-        )
-      )
-        throw new Error('Connect a guest and get recording consent first.');
+      const peers = view.peers.filter(
+        (p) =>
+          p.participant.admitted &&
+          p.participant.connected !== false &&
+          p.participant.consent &&
+          !p.participant.recordingExempt &&
+          !p.participant.recordingIssue,
+      );
       const { IncomingRecorder } =
         await import('../../../packages/recording/src/incoming');
       const take = await desktop.beginRecording(
@@ -844,7 +916,6 @@ function App() {
         },
         (e) => {
           setError(e.message);
-          session.send({ v: 1, type: 'recording', active: false });
         },
         preferences.video || defaultVideo,
       );
@@ -864,6 +935,12 @@ function App() {
   }
   async function leave(skipGuestDrain = false) {
     if (leaveBusy) return;
+    captureVersion.current++;
+    setMicrophoneMuted(true);
+    streamRef.current
+      ?.getVideoTracks()
+      .forEach((track) => (track.enabled = false));
+    session?.silenceCapture();
     setLeaveBusy(true);
     setLeaveError('');
     setError('');
@@ -888,6 +965,7 @@ function App() {
       setRawAudio(undefined);
       stream?.getTracks().forEach((t) => t.stop());
       sharing?.getTracks().forEach((t) => t.stop());
+      sharingRef.current = undefined;
       streamRef.current = undefined;
       setStream(undefined);
       setSharing(undefined);
@@ -910,23 +988,16 @@ function App() {
   }
   async function screenShare() {
     if (!session || !stream) return;
-    const wasRecording = !!view.recording?.active;
     if (!(await allowCaptureChange('Change screen sharing?'))) return;
-    if (
-      wasRecording &&
-      !sharing &&
-      !(await ask(
-        'Choose screen to share?',
-        'The previous take is finished. Continue to open your browser’s screen picker.',
-        'Choose screen',
-      ))
-    )
-      return;
     try {
-      if (sharing) {
-        sharing.getTracks().forEach((t) => t.stop());
+      if (sharingRef.current) {
+        await beginCaptureChange();
+        sharingRef.current.getTracks().forEach((track) => track.stop());
+        sharingRef.current = undefined;
         setSharing(undefined);
-        const camera = stream.getVideoTracks()[0];
+        const camera = streamRef.current
+          ?.getVideoTracks()
+          .find((track) => track.readyState === 'live');
         if (camera) await session.replaceTrack(camera);
         return;
       }
@@ -934,16 +1005,29 @@ function App() {
         video: true,
         audio: false,
       });
+      await beginCaptureChange();
       const track = screen.getVideoTracks()[0];
       track.onended = () => {
-        setSharing(undefined);
-        const camera = streamRef.current?.getVideoTracks()[0];
-        if (camera) void sessionRef.current?.replaceTrack(camera);
+        void (async () => {
+          if (session.access.role === 'host')
+            await recordRef.current?.beginCaptureChange();
+          else await session.beginCaptureChange();
+          sharingRef.current = undefined;
+          setSharing(undefined);
+          const camera = streamRef.current
+            ?.getVideoTracks()
+            .find((track) => track.readyState === 'live');
+          if (camera) await session.replaceTrack(camera);
+          await resumeCapture();
+        })().catch((error) => setError(String(error)));
       };
       await session.replaceTrack(track);
+      sharingRef.current = screen;
       setSharing(screen);
-    } catch (e) {
-      setError(String(e));
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      await resumeCapture().catch((error) => setError(String(error)));
     }
   }
   async function probe() {
@@ -994,11 +1078,7 @@ function App() {
   const active = !!view.recording?.active;
   const paused = !!view.recording?.paused;
   const admitted = view.peers.filter((p) => p.participant.admitted);
-  const ready =
-    !voiceStatus?.inputEnded &&
-    !voiceStatus?.suspended &&
-    admitted.length > 0 &&
-    admitted.every((p) => p.state === 'connected' && p.participant.consent);
+  const ready = view.status === 'In studio';
   const previewStream = useMemo(
     () =>
       sharing
@@ -1192,7 +1272,7 @@ function App() {
                 )}
                 <IconButton
                   label={
-                    !media.hasAudio
+                    !microphoneAvailable
                       ? 'Enable microphone'
                       : microphoneOff
                         ? 'Unmute microphone'
@@ -1201,7 +1281,7 @@ function App() {
                   className={microphoneOff ? 'off' : ''}
                   aria-pressed={microphoneOff}
                   onClick={() => {
-                    if (!media.hasAudio) {
+                    if (!microphoneAvailable) {
                       void preview('audio');
                       return;
                     }
@@ -1282,8 +1362,13 @@ function App() {
                       ? paused
                         ? 'Recording paused'
                         : 'Recording in progress'
-                      : recordStatus.state === 'Saved to the host folder'
-                        ? 'Take saved'
+                      : [
+                            'Saved to the host folder',
+                            'Saved with track warnings',
+                          ].includes(recordStatus.state)
+                        ? recordStatus.state === 'Saved with track warnings'
+                          ? 'Take saved · track warnings'
+                          : 'Take saved'
                         : recordStatus.state ===
                             'Recording incomplete; recover persisted segments'
                           ? 'Take incomplete · saved packages preserved'
@@ -1385,8 +1470,13 @@ function App() {
           {session?.access.role === 'guest' &&
             active &&
             !view.selfConsent &&
+            !view.selfExempt &&
             view.status !== 'In studio' && (
               <RecordingConsent
+                onRequestExclusion={() =>
+                  session.send({ v: 1, type: 'request-recording-exclusion' })
+                }
+                exclusionPending={view.exclusionRequested}
                 onAccept={() =>
                   session.send({ v: 1, type: 'consent', allow: true })
                 }
@@ -1396,6 +1486,7 @@ function App() {
           {consentPrompt &&
             session?.access.role === 'guest' &&
             !view.selfConsent &&
+            !view.selfExempt &&
             !(active && view.status !== 'In studio') && (
               <RecordingConsent
                 recording={active}
@@ -1460,32 +1551,64 @@ function App() {
           )}
           {session?.access.role === 'guest' && view.recording !== undefined && (
             <div className="consent-panel">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={view.selfConsent === true}
-                  onChange={(e) => {
-                    if (!e.target.checked) {
-                      microphoneRef.current?.setEnabled(false);
-                      stream?.getTracks().forEach((t) => (t.enabled = false));
-                      setMuted(true);
-                      setCameraOff(true);
+              {view.selfExempt ? (
+                <p>Excluded from this recording by the host.</p>
+              ) : active && view.selfConsent ? (
+                <>
+                  <p>
+                    {view.recordingIssue
+                      ? 'Your track is interrupted. The host’s take is still running.'
+                      : 'Your audio and video are being recorded.'}
+                  </p>
+                  <button
+                    disabled={view.exclusionRequested}
+                    onClick={() =>
+                      session.send({
+                        v: 1,
+                        type: 'request-recording-exclusion',
+                      })
                     }
-                    session.send({
-                      v: 1,
-                      type: 'consent',
-                      allow: e.target.checked,
-                    });
-                  }}
-                />
-                <span>
-                  Allow the host to record my call audio and video
+                  >
+                    {view.exclusionRequested
+                      ? 'Exclusion requested'
+                      : 'Request recording exclusion'}
+                  </button>
                   <small>
-                    Saved on the host’s computer. You can withdraw consent at
-                    any time.
+                    Recording continues until the host approves. Leave the
+                    studio to stop your capture immediately.
                   </small>
-                </span>
-              </label>
+                </>
+              ) : (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={view.selfConsent === true}
+                    onChange={(event) =>
+                      session.send({
+                        v: 1,
+                        type: 'consent',
+                        allow: event.target.checked,
+                      })
+                    }
+                  />
+                  <span>
+                    Allow the host to record my call audio and video
+                    <small>
+                      Recording is required to stay during a take unless the
+                      host approves exclusion. You can always leave.
+                    </small>
+                  </span>
+                </label>
+              )}
+              {view.recordingIssue && (
+                <button
+                  onClick={() =>
+                    session.send({ v: 1, type: 'recording-source-ready' })
+                  }
+                >
+                  Retry my recording
+                </button>
+              )}
             </div>
           )}
           {compilation.state === 'running' && (
@@ -1762,19 +1885,76 @@ function App() {
                   <div>
                     <strong>{p.participant.name}</strong>
                     <small>
-                      {!p.participant.admitted
-                        ? 'Waiting for admission'
-                        : p.participant.consent === false
-                          ? 'Consent needed'
-                          : p.state}
+                      {p.participant.exclusionRequested
+                        ? 'Requests recording exclusion'
+                        : p.participant.recordingIssue
+                          ? 'Recording track interrupted'
+                          : p.participant.recordingStalled
+                            ? 'Recording uploads delayed'
+                            : p.participant.recordingExempt
+                              ? 'Recording excluded by host'
+                              : !p.participant.admitted
+                                ? 'Waiting for admission'
+                                : p.participant.consent === false
+                                  ? 'Consent needed'
+                                  : p.state}
                     </small>
                   </div>
                   {session.access.role === 'host' && (
                     <div className="participant-actions">
+                      {p.participant.exclusionRequested && (
+                        <>
+                          <button
+                            aria-label={`Approve recording exclusion for ${p.participant.name}`}
+                            onClick={() =>
+                              session.send({
+                                v: 1,
+                                type: 'recording-exclusion',
+                                peer: p.participant.id,
+                                allow: true,
+                              })
+                            }
+                          >
+                            Approve exclusion
+                          </button>
+                          <IconButton
+                            label={`Decline recording exclusion for ${p.participant.name}`}
+                            onClick={() =>
+                              session.send({
+                                v: 1,
+                                type: 'recording-exclusion',
+                                peer: p.participant.id,
+                                allow: false,
+                              })
+                            }
+                          >
+                            <X size={16} />
+                          </IconButton>
+                        </>
+                      )}
+                      {p.participant.recordingExempt && (
+                        <button
+                          onClick={() =>
+                            session.send({
+                              v: 1,
+                              type: 'recording-exclusion',
+                              peer: p.participant.id,
+                              allow: false,
+                            })
+                          }
+                        >
+                          Require recording
+                        </button>
+                      )}
+
                       {!p.participant.admitted && (
                         <IconButton
                           label="Admit"
-                          disabled={active && !p.participant.consent}
+                          disabled={
+                            active &&
+                            !p.participant.consent &&
+                            !p.participant.recordingExempt
+                          }
                           onClick={() =>
                             session.send({
                               v: 1,

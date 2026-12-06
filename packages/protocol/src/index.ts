@@ -19,6 +19,8 @@ export type IceConfig = {
   iceTransportPolicy: 'all' | 'relay';
 };
 export type RecordingState = {
+  stopReason?: string;
+  interrupted?: boolean;
   active: boolean;
   takeId: string;
   paused?: boolean;
@@ -33,19 +35,37 @@ export type Participant = {
   consent?: boolean;
   obsConsent?: boolean;
   connected?: boolean;
+  recordingExempt?: boolean;
+  exclusionRequested?: boolean;
+  recordingIssue?: boolean;
+  recordingStalled?: boolean;
 };
 export type ClientMessage =
   | { v: 1; type: 'auth'; token: string; name: string; resume?: string }
   | { v: 1; type: 'rename'; name: string }
   | { v: 1; type: 'obs-consent'; allow: boolean }
   | { v: 1; type: 'leave' }
+  | { v: 1; type: 'request-recording-exclusion' }
+  | { v: 1; type: 'recording-exclusion'; peer: string; allow: boolean }
+  | { v: 1; type: 'recording-source-ready' }
   | { v: 1; type: 'auto-admit'; enabled: boolean }
   | { v: 1; type: 'remind-consent'; peer?: string }
   | { v: 1; type: 'signal'; to: string; signal: Signal }
   | { v: 1; type: 'admit' | 'remove'; peer: string }
   | { v: 1; type: 'lock'; locked: boolean }
-  | { v: 1; type: 'consent'; allow: boolean }
-  | { v: 1; type: 'recording'; active: boolean; paused?: boolean };
+  | {
+      v: 1;
+      type: 'consent';
+      allow: boolean;
+      cause?: 'capture-change' | 'capture-error';
+    }
+  | {
+      v: 1;
+      type: 'recording';
+      active: boolean;
+      paused?: boolean;
+      cause?: 'capture-change' | 'capture-error';
+    };
 export type ServerMessage =
   | {
       v: 1;
@@ -149,21 +169,47 @@ export function parseClient(raw: string): ClientMessage {
     return { v: 1, type: 'signal', to: m.to, signal: m.signal };
   if ((m.type === 'admit' || m.type === 'remove') && identifier(m.peer))
     return { v: 1, type: m.type, peer: m.peer };
+  if (
+    m.type === 'request-recording-exclusion' ||
+    m.type === 'recording-source-ready'
+  )
+    return { v: 1, type: m.type };
+  if (
+    m.type === 'recording-exclusion' &&
+    identifier(m.peer) &&
+    typeof m.allow === 'boolean'
+  )
+    return { v: 1, type: 'recording-exclusion', peer: m.peer, allow: m.allow };
   if (m.type === 'lock' && typeof m.locked === 'boolean')
     return { v: 1, type: 'lock', locked: m.locked };
   if (m.type === 'obs-consent' && typeof m.allow === 'boolean')
     return { v: 1, type: 'obs-consent', allow: m.allow };
-  if (m.type === 'consent' && typeof m.allow === 'boolean')
-    return { v: 1, type: 'consent', allow: m.allow };
+  if (
+    m.type === 'consent' &&
+    typeof m.allow === 'boolean' &&
+    (m.cause === undefined ||
+      m.cause === 'capture-change' ||
+      m.cause === 'capture-error')
+  )
+    return {
+      v: 1,
+      type: 'consent',
+      allow: m.allow,
+      ...(m.cause ? { cause: m.cause } : {}),
+    };
   if (
     m.type === 'recording' &&
     typeof m.active === 'boolean' &&
+    (m.cause === undefined ||
+      m.cause === 'capture-change' ||
+      m.cause === 'capture-error') &&
     (m.paused === undefined || typeof m.paused === 'boolean')
   )
     return {
       v: 1,
       type: 'recording',
       active: m.active,
+      ...(m.cause ? { cause: m.cause } : {}),
       paused: m.paused as boolean | undefined,
     };
   throw new Error('Invalid signaling message');
@@ -197,6 +243,11 @@ export function parseServer(raw: string): ServerMessage {
     (m.recording === undefined ||
       (isRecord(m.recording) &&
         typeof m.recording.active === 'boolean' &&
+        (m.recording.stopReason === undefined ||
+          (typeof m.recording.stopReason === 'string' &&
+            m.recording.stopReason.length <= 200)) &&
+        (m.recording.interrupted === undefined ||
+          typeof m.recording.interrupted === 'boolean') &&
         (m.recording.revision === undefined ||
           (Number.isSafeInteger(m.recording.revision) &&
             Number(m.recording.revision) >= 0)) &&
@@ -218,7 +269,16 @@ export function parseServer(raw: string): ServerMessage {
         typeof p.name === 'string' &&
         p.name.length <= 60 &&
         (p.role === 'host' || p.role === 'guest') &&
-        typeof p.admitted === 'boolean',
+        typeof p.admitted === 'boolean' &&
+        [
+          'consent',
+          'connected',
+          'obsConsent',
+          'recordingExempt',
+          'exclusionRequested',
+          'recordingIssue',
+          'recordingStalled',
+        ].every((key) => p[key] === undefined || typeof p[key] === 'boolean'),
     ) &&
     (m.type === 'roster' || identifier(m.self))
   )

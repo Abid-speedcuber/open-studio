@@ -2,115 +2,196 @@ import type { RecordingState } from '../../protocol/src/index';
 import type { NativeSegment } from '../../platform/src/index';
 const LIMIT = 128 * 1024 * 1024;
 type Pending = { id: string; size: number; segment: NativeSegment };
+let sharedDatabase: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('open-studio-pending-recordings', 2);
+  if (sharedDatabase) return sharedDatabase;
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('open-studio-pending-recordings', 3);
     request.onupgradeneeded = () => {
       const store = request.result.objectStoreNames.contains('packages')
         ? request.transaction!.objectStore('packages')
         : request.result.createObjectStore('packages', { keyPath: 'id' });
       if (!store.indexNames.contains('size')) store.createIndex('size', 'size');
+      if (!request.result.objectStoreNames.contains('metadata')) {
+        const metadata = request.result.createObjectStore('metadata');
+        // One migration scan preserves existing backups. Recording-time writes
+        // update this counter in the same transaction as their package.
+        let bytes = 0;
+        const cursor = store.index('size').openKeyCursor();
+        cursor.onsuccess = () => {
+          if (cursor.result) {
+            bytes += Number(cursor.result.key);
+            cursor.result.continue();
+          } else metadata.put(bytes, 'bytes');
+        };
+      }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () =>
+    request.onsuccess = () => {
+      const db = request.result;
+      const reset = () => {
+        if (sharedDatabase === opening) sharedDatabase = undefined;
+      };
+      db.onversionchange = () => {
+        db.close();
+        reset();
+      };
+      db.onclose = reset;
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (sharedDatabase === opening) sharedDatabase = undefined;
       reject(new Error('Local recording backup storage is unavailable'));
+    };
+  });
+  sharedDatabase = opening;
+  return opening;
+}
+type Staging = {
+  segment: NativeSegment;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+let staging: Staging[] = [];
+let stagingTimer: ReturnType<typeof setTimeout> | undefined;
+function stage(segment: NativeSegment) {
+  return new Promise<void>((resolve, reject) => {
+    staging.push({ segment, resolve, reject });
+    if (!stagingTimer)
+      stagingTimer = setTimeout(() => {
+        stagingTimer = undefined;
+        const batch = staging;
+        staging = [];
+        void stageBatch(batch.map((row) => row.segment)).then(
+          () => batch.forEach((row) => row.resolve()),
+          (error) => batch.forEach((row) => row.reject(error)),
+        );
+      }, 80);
   });
 }
-async function stage(segment: NativeSegment) {
-  const db = await database();
+type Removal = {
+  id: string;
+  size: number;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+let removals: Removal[] = [];
+let removalTimer: ReturnType<typeof setTimeout> | undefined;
+function takeRemovals() {
+  if (removalTimer) clearTimeout(removalTimer);
+  removalTimer = undefined;
+  const batch = removals;
+  removals = [];
+  return batch;
+}
+async function stageBatch(segments: NativeSegment[]) {
+  const acknowledged = takeRemovals();
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction('packages', 'readwrite', {
-          durability: 'strict',
-        }),
-        store = tx.objectStore('packages');
-      let total = 0;
-      const cursor = store.index('size').openKeyCursor();
-      cursor.onsuccess = () => {
-        const row = cursor.result;
-        if (row) {
-          total += Number(row.key);
-          row.continue();
-        } else if (total + segment.bytes.byteLength > LIMIT) tx.abort();
-        else
-          store.put({
-            id: packageId(segment),
-            size: segment.bytes.byteLength,
-            segment,
-          } satisfies Pending);
-      };
-      tx.oncomplete = () => resolve();
-      tx.onabort = tx.onerror = () =>
-        reject(
-          new Error(
-            'Local recording backup is full or unavailable. Pending packages are preserved.',
-          ),
-        );
-    });
-  } finally {
-    db.close();
+    await commitBackups(segments, acknowledged);
+    acknowledged.forEach((row) => row.resolve());
+  } catch (error) {
+    acknowledged.forEach((row) => row.reject(error));
+    throw error;
   }
+}
+async function commitBackups(
+  segments: NativeSegment[],
+  acknowledged: Removal[],
+) {
+  if (!segments.length && !acknowledged.length) return;
+  const db = await database();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(['packages', 'metadata'], 'readwrite', {
+      durability: segments.length ? 'strict' : 'relaxed',
+    });
+    const store = tx.objectStore('packages'),
+      metadata = tx.objectStore('metadata');
+    const usage = metadata.get('bytes');
+    const added = segments.reduce(
+      (sum, segment) => sum + segment.bytes.byteLength,
+      0,
+    );
+    const removed = acknowledged.reduce((sum, row) => sum + row.size, 0);
+    usage.onsuccess = () => {
+      const total = usage.result;
+      if (
+        !Number.isSafeInteger(total) ||
+        total < removed ||
+        total + added - removed > LIMIT
+      ) {
+        tx.abort();
+        return;
+      }
+      for (const row of acknowledged) store.delete(row.id);
+      for (const segment of segments)
+        store.add({
+          id: packageId(segment),
+          size: segment.bytes.byteLength,
+          segment,
+        } satisfies Pending);
+      metadata.put(total + added - removed, 'bytes');
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = tx.onerror = () =>
+      reject(
+        new Error(
+          'Local recording backup is full or unavailable. Pending packages are preserved.',
+        ),
+      );
+  });
 }
 
 async function loadPending(id: string): Promise<Pending> {
   const db = await database();
-  try {
-    return await new Promise<Pending>((resolve, reject) => {
-      const request = db
-        .transaction('packages', 'readonly')
-        .objectStore('packages')
-        .get(id);
-      request.onsuccess = () =>
-        request.result
-          ? resolve(request.result)
-          : reject(new Error('Pending recording package is missing'));
-      request.onerror = () => reject(request.error);
-    });
-  } finally {
-    db.close();
-  }
+  return await new Promise<Pending>((resolve, reject) => {
+    const request = db
+      .transaction('packages', 'readonly')
+      .objectStore('packages')
+      .get(id);
+    request.onsuccess = () =>
+      request.result
+        ? resolve(request.result)
+        : reject(new Error('Pending recording package is missing'));
+    request.onerror = () => reject(request.error);
+  });
 }
 export async function pendingPackageSummary(): Promise<{
   count: number;
   bytes: number;
 }> {
   const db = await database();
-  try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction('packages', 'readonly');
-      const cursor = tx.objectStore('packages').index('size').openKeyCursor();
-      let count = 0,
-        bytes = 0;
-      cursor.onsuccess = () => {
-        if (cursor.result) {
-          count++;
-          bytes += Number(cursor.result.key);
-          cursor.result.continue();
-        } else resolve({ count, bytes });
-      };
-      cursor.onerror = () => reject(cursor.error);
-    });
-  } finally {
-    db.close();
-  }
+  return await new Promise((resolve, reject) => {
+    const tx = db.transaction(['packages', 'metadata'], 'readonly');
+    const count = tx.objectStore('packages').count();
+    const bytes = tx.objectStore('metadata').get('bytes');
+    tx.oncomplete = () =>
+      resolve({ count: count.result, bytes: bytes.result || 0 });
+    tx.onabort = tx.onerror = () =>
+      reject(new Error('Could not read recording backup usage'));
+  });
 }
 
 function packageId(s: NativeSegment) {
-  return `${s.sessionId}:${s.participantId}:${s.kind}:${s.sequence}`;
+  return `${s.sessionId}:${s.participantId}:${s.kind}:${s.epoch || 'legacy'}:${s.sequence}`;
 }
-async function remove(segment: NativeSegment) {
-  const db = await database();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction('packages', 'readwrite');
-      tx.objectStore('packages').delete(packageId(segment));
-      tx.oncomplete = () => resolve();
-      tx.onabort = tx.onerror = () =>
-        reject(new Error('Could not acknowledge local backup'));
+function remove(segment: NativeSegment) {
+  return new Promise<void>((resolve, reject) => {
+    // Each transfer queues this once, after its durable host ACK. The next
+    // staging transaction can delete these backups without another disk commit.
+    removals.push({
+      id: packageId(segment),
+      size: segment.bytes.byteLength,
+      resolve,
+      reject,
     });
-  } finally {
-    db.close();
-  }
+    if (!removalTimer)
+      removalTimer = setTimeout(() => {
+        const batch = takeRemovals();
+        void commitBackups([], batch).then(
+          () => batch.forEach((row) => row.resolve()),
+          (error) => batch.forEach((row) => row.reject(error)),
+        );
+      }, 1000);
+  });
 }
 export function encodePackage(segment: NativeSegment) {
   const { bytes, ...metadata } = segment;
@@ -127,6 +208,8 @@ export class GuestUpload {
   private closed = false;
   private failure?: Error;
   private pending = 0;
+  private hotPackages = new Map<string, NativeSegment>();
+  private hotBytes = 0;
   private busy = false;
   private courtesyDelay = 2;
   setCallPressure(rttMs: number) {
@@ -134,6 +217,7 @@ export class GuestUpload {
   }
   private controlWork: Promise<void> = Promise.resolve();
   private transfers: Promise<void> = Promise.resolve();
+  private cleanupWork: Promise<void> = Promise.resolve();
   private controlTimer: ReturnType<typeof setInterval>;
   constructor(
     private origin: string,
@@ -217,7 +301,8 @@ export class GuestUpload {
             value.type !== expected ||
             (segment &&
               (value.sequence !== segment.sequence ||
-                value.kind !== segment.kind))
+                value.kind !== segment.kind ||
+                value.epoch !== segment.epoch))
           )
             throw new Error('Invalid recording acknowledgment');
           clean();
@@ -264,6 +349,13 @@ export class GuestUpload {
   write(segment: NativeSegment) {
     this.report(++this.pending);
     const id = packageId(segment);
+    this.hotPackages.set(id, segment);
+    this.hotBytes += segment.bytes.byteLength;
+    while (this.hotBytes > 4 * 1024 * 1024 && this.hotPackages.size) {
+      const first = this.hotPackages.entries().next().value!;
+      this.hotPackages.delete(first[0]);
+      this.hotBytes -= first[1].bytes.byteLength;
+    }
     const staged = stage(segment);
     const transfer = this.transfers.then(async () => {
       await staged;
@@ -271,7 +363,8 @@ export class GuestUpload {
       await this.controlWork;
       this.busy = true;
       try {
-        const { segment: saved } = await loadPending(id);
+        const saved =
+          this.hotPackages.get(id) || (await loadPending(id)).segment;
         const packet = encodePackage(saved);
         await this.retry(async (socket) => {
           await this.exchange(
@@ -308,9 +401,25 @@ export class GuestUpload {
             saved,
           );
         });
-        await remove(saved);
+        // Host ACK is already durable. Cleanup may run behind the next upload;
+        // a crash here merely retains an extra local backup, never loses data.
+        this.cleanupWork = Promise.all([this.cleanupWork, remove(saved)])
+          .then(() => {})
+          .catch((error) => {
+            if (this.failure) return;
+            this.failure =
+              error instanceof Error
+                ? error
+                : new Error('Could not clean acknowledged backups');
+            this.onFailure(this.failure);
+          });
         this.report(--this.pending);
       } finally {
+        const hot = this.hotPackages.get(id);
+        if (hot) {
+          this.hotPackages.delete(id);
+          this.hotBytes -= hot.bytes.byteLength;
+        }
         this.busy = false;
       }
     });
@@ -321,16 +430,20 @@ export class GuestUpload {
       this.onFailure(this.failure);
     });
     // Capture waits for durable staging, not network delivery. Queued transfers
-    // retain keys only and read one payload from IndexedDB when ready to send.
+    // keep a bounded 4 MiB hot cache, falling back to IndexedDB for older payloads.
     return staged;
   }
-  async finish(takeId: string) {
-    clearInterval(this.controlTimer);
+  async flush() {
     await this.transfers;
+    await this.cleanupWork;
     await this.controlWork;
     if (this.failure) throw this.failure;
     if (this.pending)
       throw new Error('Recording packages are still pending; backups retained');
+  }
+  async finish(takeId: string) {
+    clearInterval(this.controlTimer);
+    await this.flush();
     this.busy = true;
     await this.retry((socket) =>
       this.exchange(
@@ -343,6 +456,8 @@ export class GuestUpload {
   close() {
     clearInterval(this.controlTimer);
     this.closed = true;
+    this.hotPackages.clear();
+    this.hotBytes = 0;
     this.socket?.close();
   }
 }
@@ -353,7 +468,7 @@ export async function downloadPendingPackages() {
       request = tx.objectStore('packages').getAll();
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
-  }).finally(() => db.close());
+  });
   if (!rows.length) return false;
   const parts: BlobPart[] = [new TextEncoder().encode('OpenStudioPending1\n')];
   for (const row of rows) {

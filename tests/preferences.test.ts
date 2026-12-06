@@ -113,3 +113,23 @@ it('migrates old noise suppression choices and rejects malformed voice settings'
     store.save({ ...migrated, voice: { ...migrated.voice, gainDb: 100 } }),
   ).toThrow('Invalid voice settings');
 });
+
+it('migrates the old raw speaker-unsafe default once and then preserves an explicit echo-cancellation choice', async () => {
+  const { root, codec } = await fixture();
+  const old = structuredClone(defaultPreferences);
+  delete old.callAudioDefaults;
+  old.echoCancellation = false;
+  old.voice.preset = 'raw';
+  await writeFile(
+    join(root, 'preferences.json'),
+    JSON.stringify({ version: 1, preferences: old }),
+  );
+  const store = new PreferencesStore(root, codec);
+  expect((await store.load()).echoCancellation).toBe(true);
+  const chosen = store.get();
+  chosen.echoCancellation = false;
+  await store.save(chosen);
+  expect(
+    (await new PreferencesStore(root, codec).load()).echoCancellation,
+  ).toBe(false);
+});

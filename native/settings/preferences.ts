@@ -34,6 +34,13 @@ export class PreferencesStore {
       this.preferences = validatePreferences({
         ...defaultPreferences,
         ...parsed.preferences,
+        // 0.8 raw defaults disabled acoustic echo protection for speaker calls.
+        // Migrate once; subsequent explicit headphone/raw choices are preserved.
+        ...(parsed.preferences?.callAudioDefaults === undefined &&
+        parsed.preferences?.voice?.preset === 'raw'
+          ? { echoCancellation: true }
+          : {}),
+        callAudioDefaults: 1,
         voice: parsed.preferences?.voice || {
           ...defaultVoice,
           denoise:

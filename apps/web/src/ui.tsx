@@ -86,11 +86,34 @@ export function Tile({
   speakerId?: string;
 }) {
   const ref = useRef<HTMLVideoElement>(null);
+  const menu = useRef<HTMLDetailsElement>(null);
   const level = useMeter(stream);
   const media = useMediaState(stream);
   const playbackGain = useRef<GainNode | undefined>(undefined);
-  const mixed = !local && !!stream?.getAudioTracks().length;
+  const speaker = useRef<HTMLAudioElement>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const boosted = volume > 1;
   const [speakerError, setSpeakerError] = useState('');
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (menu.current?.open && !menu.current.contains(event.target as Node))
+        menu.current.open = false;
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && menu.current?.open) {
+        event.preventDefault();
+        menu.current.open = false;
+        menu.current.querySelector('summary')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('keydown', escape);
+    };
+  }, []);
+
   useEffect(() => {
     const video = ref.current;
     if (video) {
@@ -108,36 +131,58 @@ export function Tile({
         listeningContext().currentTime,
         0.02,
       );
-    else if (ref.current) ref.current.volume = Math.min(1, volume);
+    else if (speaker.current) speaker.current.volume = Math.min(1, volume);
   }, [volume]);
   useEffect(() => {
-    if (local || !stream?.getAudioTracks().length) return;
-    const ctx = listeningContext(),
-      source = ctx.createMediaStreamSource(stream),
-      gain = ctx.createGain(),
+    const audio = speaker.current;
+    if (local || !stream || !media.hasAudio || !audio) return;
+    let source: MediaStreamAudioSourceNode | undefined;
+    let gain: GainNode | undefined;
+    let limiter: DynamicsCompressorNode | undefined;
+    let destination: MediaStreamAudioDestinationNode | undefined;
+    if (boosted) {
+      const ctx = listeningContext();
+      source = ctx.createMediaStreamSource(stream);
+      gain = ctx.createGain();
       limiter = ctx.createDynamicsCompressor();
-    gain.gain.value = volume;
-    limiter.threshold.value = -3;
-    limiter.knee.value = 0;
-    limiter.ratio.value = 20;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.1;
-    source.connect(gain);
-    gain.connect(limiter);
-    limiter.connect(ctx.destination);
-    playbackGain.current = gain;
-    void ctx.resume().catch(() => {});
+      destination = ctx.createMediaStreamDestination();
+      gain.gain.value = volume;
+      limiter.threshold.value = -3;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.1;
+      source.connect(gain).connect(limiter).connect(destination);
+      playbackGain.current = gain;
+      audio.srcObject = destination.stream;
+      audio.volume = 1;
+      void ctx.resume().catch(() => {});
+    } else {
+      // Keep ordinary remote playback on the media-element path used by browser AEC.
+      // The visual video stays muted, so each participant has one audible output.
+      audio.srcObject = new MediaStream(
+        stream.getAudioTracks().filter((track) => track.readyState === 'live'),
+      );
+      audio.volume = Math.min(1, volume);
+    }
+    void audio
+      .play()
+      .then(() => setAudioBlocked(false))
+      .catch(() => setAudioBlocked(true));
     return () => {
-      source.disconnect();
-      gain.disconnect();
-      limiter.disconnect();
+      audio.pause();
+      audio.srcObject = null;
+      source?.disconnect();
+      gain?.disconnect();
+      limiter?.disconnect();
+      destination?.stream.getTracks().forEach((track) => track.stop());
       playbackGain.current = undefined;
     };
-    // Volume is updated independently without restarting playback nodes.
+    // Volume changes within a mode update the existing gain/element above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [local, stream]);
+  }, [local, stream, media.hasAudio, boosted]);
   useEffect(() => {
-    const video = ref.current as HTMLVideoElement & {
+    const video = speaker.current as HTMLAudioElement & {
       setSinkId?: (id: string) => Promise<void>;
     };
     if (!local)
@@ -163,12 +208,28 @@ export function Tile({
           {speakerError}
         </p>
       )}
+      {!local && (
+        <audio ref={speaker} autoPlay aria-label={`${name} call audio`} />
+      )}
+      {audioBlocked && !local && (
+        <button
+          onClick={() => {
+            void listeningContext().resume();
+            void speaker.current
+              ?.play()
+              .then(() => setAudioBlocked(false))
+              .catch(() => {});
+          }}
+        >
+          Enable call audio
+        </button>
+      )}
       <div className={`picture ${media.video ? 'has-video' : 'camera-off'}`}>
         <video
           ref={ref}
           autoPlay
           playsInline
-          muted={local || mixed}
+          muted
           aria-label={`${name} video`}
         />
         <span className="initial">{name.slice(0, 1).toUpperCase()}</span>
@@ -198,11 +259,11 @@ export function Tile({
         </span>
         <span className="connection">{status}</span>
         {!local && (
-          <details className="tile-menu">
+          <details className="tile-menu" ref={menu}>
             <summary aria-label={`${name} options`}>
               <MoreHorizontal size={17} />
             </summary>
-            <div>
+            <div role="group" aria-label={`${name} audio options`}>
               <button onClick={() => onVolume?.(volume ? 0 : 1)}>
                 {volume ? <VolumeX size={14} /> : <Volume2 size={14} />}{' '}
                 {volume ? 'Mute locally' : 'Unmute locally'}
@@ -244,10 +305,14 @@ export function RecordingConsent({
   onAccept,
   onLeave,
   recording = true,
+  onRequestExclusion,
+  exclusionPending,
 }: {
   onAccept: () => void;
   onLeave: () => void;
   recording?: boolean;
+  onRequestExclusion?: () => void;
+  exclusionPending?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -266,10 +331,17 @@ export function RecordingConsent({
       <p>
         {recording
           ? 'This studio is recording. After admission, your audio and video will be recorded on this device and saved on the host’s computer.'
-          : 'The host requests permission to record your audio and video. Recording is saved on the host’s computer. You can withdraw consent at any time.'}
+          : 'The host requests permission to record your audio and video. Recording is saved on the host’s computer. During a take, request exclusion from the host or leave to stop your capture.'}
       </p>
       <div className="consent-actions">
         <button onClick={onLeave}>Leave studio</button>
+        {onRequestExclusion && (
+          <button disabled={exclusionPending} onClick={onRequestExclusion}>
+            {exclusionPending
+              ? 'Exclusion requested'
+              : 'Request recording exclusion'}
+          </button>
+        )}
         <button className="primary" onClick={onAccept}>
           Accept recording & continue
         </button>

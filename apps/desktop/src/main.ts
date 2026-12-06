@@ -11,6 +11,7 @@ import {
   safeStorage,
   net,
   Menu,
+  powerSaveBlocker,
 } from 'electron';
 import { readFile, writeFile, realpath, mkdir, access } from 'node:fs/promises';
 import { join, extname, dirname, resolve, sep } from 'node:path';
@@ -109,6 +110,7 @@ let server: EmbeddedServer | undefined;
 let store: RecordingStore | undefined;
 let obs: ObsServer | undefined;
 let obsStarting = false;
+let studioPowerBlocker: number | undefined;
 let destination = '';
 const recordingRoots = new Set<string>();
 async function recordingRoot(id: string) {
@@ -155,6 +157,9 @@ async function stopHost() {
   await tunnel.stop();
   await server?.close();
   server = undefined;
+  if (studioPowerBlocker !== undefined)
+    powerSaveBlocker.stop(studioPowerBlocker);
+  studioPowerBlocker = undefined;
 }
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
@@ -538,6 +543,8 @@ app.whenReady().then(async () => {
             store = new RecordingStore(destination, quota, quota / 2);
             const next = new EmbeddedServer({
               autoAdmit: preferences.get().autoAdmit,
+              noteTrackIssue: (id, message) =>
+                store!.noteTrackIssue(id, message),
               onObsSources: (sources) => obs?.setSources(sources),
               writeSegment: (segment) => store!.write(segment),
               addParticipant: (participant) =>
@@ -565,6 +572,13 @@ app.whenReady().then(async () => {
               throw error;
             }
             server = next;
+            try {
+              studioPowerBlocker ??= powerSaveBlocker.start(
+                'prevent-app-suspension',
+              );
+            } catch {
+              console.warn('OS sleep prevention is unavailable');
+            }
             let guestUrl =
               (settings.connectionMode === 'local' ? '' : settings.publicUrl) ||
               server.origin;
@@ -652,7 +666,10 @@ app.whenReady().then(async () => {
           )
             throw new Error('Invalid recording failure');
           if (!store) throw new Error('No recording');
-          server?.stopRecording();
+          server?.stopRecording(
+            typeof args[0] === 'string' ? args[0] : undefined,
+            typeof args[0] === 'string',
+          );
           try {
             await server?.drainUploads();
           } catch (error) {
@@ -663,7 +680,7 @@ app.whenReady().then(async () => {
             );
           }
           if (typeof args[0] === 'string') await store.fail(args[0]);
-          return store.finish();
+          return store.finish(server?.recordingOutcome);
         case 'recover':
           return destination
             ? new RecordingStore(destination, quota, quota / 2).recover()

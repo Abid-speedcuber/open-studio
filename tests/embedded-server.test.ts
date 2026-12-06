@@ -139,18 +139,13 @@ it('enforces admission, consent and host-only recording control', async () => {
     const last = host.messages.at(-1);
     return (
       last?.type === 'roster' &&
-      !last.recording?.active &&
-      !last.peers.find((p) => p.id === welcome.self)?.consent
+      !!last.recording?.active &&
+      !last.peers.some((p) => p.id === welcome.self)
     );
   });
-  guest.ws.send(JSON.stringify({ v: 1, type: 'lock', locked: true }));
-  await wait(() =>
-    guest.messages.some(
-      (m) => m.type === 'error' && m.message === 'Host permission required',
-    ),
-  );
 });
-it('does not start recording before every admitted guest consents', async () => {
+
+it('starts the host take while unconsenting guests wait rather than blocking it', async () => {
   const { room, origin } = await fixture();
   const host = await client(origin, room.id, room.hostToken, 'Host', true);
   const guest = await client(origin, room.id, room.guestToken);
@@ -167,7 +162,10 @@ it('does not start recording before every admitted guest consents', async () => 
   host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
   await wait(() =>
     host.messages.some(
-      (m) => m.type === 'error' && m.message.includes('consent'),
+      (m) =>
+        m.type === 'roster' &&
+        m.recording?.active === true &&
+        m.peers.some((p) => p.role === 'guest' && !p.admitted),
     ),
   );
 });
@@ -637,4 +635,149 @@ it('requires separate OBS permission and keeps source recording active when OBS 
   expect(last?.type === 'roster' && last.recording?.active).toBe(true);
   server.setObsActive(false);
   expect(onObsSources.mock.lastCall?.[0]).toEqual([]);
+});
+
+it('distinguishes a lost host from an intentional recording stop after reconnect grace expires', async () => {
+  const { room, origin, server } = await fixture(60000, [], {
+    autoAdmit: true,
+    reconnectGraceMs: 40,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const guest = await client(origin, room.id, room.guestToken);
+  guest.ws.send(JSON.stringify({ v: 1, type: 'consent', allow: true }));
+  await wait(() =>
+    host.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.peers.some((p) => p.role === 'guest' && p.consent),
+    ),
+  );
+  host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
+  await wait(() =>
+    guest.messages.some((m) => m.type === 'roster' && m.recording?.active),
+  );
+  host.ws.terminate();
+  await wait(() => server.recordingOutcome.interrupted === true);
+  expect(server.recordingOutcome.stopReason).toContain('Host disconnected');
+});
+
+it('only lets the host approve recording exclusion and keeps the take running through approval and re-entry', async () => {
+  const { room, origin, server } = await fixture(60000, [], {
+    autoAdmit: true,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const guest = await client(origin, room.id, room.guestToken);
+  const welcome = guest.messages.find((m) => m.type === 'welcome');
+  if (welcome?.type !== 'welcome') throw new Error('No guest');
+  guest.ws.send(JSON.stringify({ v: 1, type: 'consent', allow: true }));
+  await wait(() =>
+    host.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.peers.some((p) => p.id === welcome.self && p.consent),
+    ),
+  );
+  host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
+  await wait(() =>
+    guest.messages.some((m) => m.type === 'roster' && m.recording?.active),
+  );
+  guest.ws.send(JSON.stringify({ v: 1, type: 'request-recording-exclusion' }));
+  await wait(() =>
+    host.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.peers.some(
+          (p) =>
+            p.id === welcome.self &&
+            p.exclusionRequested &&
+            !p.recordingExempt &&
+            p.consent,
+        ),
+    ),
+  );
+  host.ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'recording-exclusion',
+      peer: welcome.self,
+      allow: true,
+    }),
+  );
+  await wait(() =>
+    guest.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.recording?.active &&
+        m.peers.some((p) => p.id === welcome.self && p.recordingExempt),
+    ),
+  );
+  host.ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'recording-exclusion',
+      peer: welcome.self,
+      allow: false,
+    }),
+  );
+  await wait(() =>
+    guest.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.recording?.active &&
+        m.peers.some(
+          (p) => p.id === welcome.self && !p.recordingExempt && !p.admitted,
+        ),
+    ),
+  );
+  guest.ws.send(JSON.stringify({ v: 1, type: 'consent', allow: true }));
+  await wait(() => {
+    const last = guest.messages.at(-1);
+    return (
+      last?.type === 'roster' &&
+      !!last.recording?.active &&
+      last.peers.some((p) => p.id === welcome.self && p.admitted && p.consent)
+    );
+  });
+  expect(server.recordingOutcome.stopReason).toBeUndefined();
+});
+
+it('isolates a guest capture failure instead of ending the host take', async () => {
+  const issues = vi.fn(async () => {});
+  const { room, origin } = await fixture(60000, [], {
+    autoAdmit: true,
+    noteTrackIssue: issues,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const guest = await client(origin, room.id, room.guestToken);
+  guest.ws.send(JSON.stringify({ v: 1, type: 'consent', allow: true }));
+  await wait(() =>
+    host.messages.some(
+      (m) =>
+        m.type === 'roster' &&
+        m.peers.some((p) => p.role === 'guest' && p.consent),
+    ),
+  );
+  host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
+  await wait(() =>
+    guest.messages.some((m) => m.type === 'roster' && m.recording?.active),
+  );
+  guest.ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'consent',
+      allow: false,
+      cause: 'capture-error',
+    }),
+  );
+  await wait(() => {
+    const last = host.messages.at(-1);
+    return (
+      last?.type === 'roster' &&
+      !!last.recording?.active &&
+      last.peers.some(
+        (p) => p.role === 'guest' && p.consent && p.recordingIssue,
+      )
+    );
+  });
+  expect(issues).toHaveBeenCalledOnce();
 });

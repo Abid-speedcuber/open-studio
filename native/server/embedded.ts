@@ -24,6 +24,8 @@ import {
 } from '../../packages/protocol/src/index.ts';
 
 export type RecordingState = {
+  stopReason?: string;
+  interrupted?: boolean;
   active: boolean;
   takeId: string;
   paused?: boolean;
@@ -41,7 +43,9 @@ type Client = {
   authenticated: boolean;
   mediaToken: string;
   resumeToken: string;
+  lastPackageAt?: number;
   reminderAt: number;
+  awaitingRecordingConsent?: boolean;
   lastPackages: Map<string, { digest: string; ack: string }>;
   window: number;
   count: number;
@@ -63,6 +67,7 @@ export interface EmbeddedOptions {
   reconnectGraceMs?: number;
   onObsSources?: (sources: { id: string; name: string }[]) => void;
   writeSegment?: (segment: Segment) => Promise<unknown>;
+  noteTrackIssue?: (id: string, message: string) => Promise<void>;
   addParticipant?: (participant: { id: string; name: string }) => Promise<void>;
 }
 /** Public surface: guest assets, runtime config and bounded signaling only. Administration is native-only. */
@@ -93,6 +98,7 @@ export class EmbeddedServer {
   private autoAdmit = false;
   private obsActive = false;
   private recording: RecordingState = { active: false, takeId: '' };
+  private healthTimer?: ReturnType<typeof setInterval>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private lastEmpty = Date.now();
   private localOrigin = '';
@@ -149,15 +155,15 @@ export class EmbeddedServer {
       : [];
   }
   recordingParticipants() {
-    const peers = this.peers().filter((p) => p.admitted);
-    if (
-      peers.length < 2 ||
-      peers.some((p) => !p.consent || p.connected === false)
-    )
-      throw new Error(
-        'A connected remote participant and explicit recording consent are required',
-      );
-    return peers.map((p) => ({ id: p.id, name: p.name }));
+    return this.peers()
+      .filter(
+        (p) =>
+          p.admitted &&
+          p.connected !== false &&
+          (p.role === 'host' ||
+            (p.consent && !p.recordingExempt && !p.recordingIssue)),
+      )
+      .map((p) => ({ id: p.id, name: p.name }));
   }
   prepareRecording(takeId: string) {
     this.preparedTake = takeId;
@@ -191,8 +197,21 @@ export class EmbeddedServer {
         : 0,
     };
   }
-  stopRecording() {
-    this.recording = { ...this.recording, active: false };
+  get recordingOutcome() {
+    return {
+      stopReason: this.recording.stopReason,
+      interrupted: this.recording.interrupted,
+    };
+  }
+  stopRecording(reason = 'Stopped by the host', interrupted = false) {
+    if (!this.recording.active) return;
+    if (!this.recordingPausedAt) this.recordingPausedAt = Date.now();
+    this.recording = {
+      ...this.recording,
+      active: false,
+      stopReason: reason,
+      interrupted,
+    };
     this.broadcast();
   }
   private peers() {
@@ -222,6 +241,25 @@ export class EmbeddedServer {
           obsActive: this.obsActive,
           recording: this.recordingView(),
         });
+  }
+  private checkRecordingHealth() {
+    let changed = false;
+    for (const client of this.clients) {
+      const stalled = !!(
+        this.recording.active &&
+        !this.recording.paused &&
+        this.expectedUploads.has(client.peer.id) &&
+        !this.finishedUploads.has(client.peer.id) &&
+        !client.peer.recordingExempt &&
+        !client.peer.recordingIssue &&
+        Date.now() - (client.lastPackageAt || this.recordingStarted) > 20000
+      );
+      if (!!client.peer.recordingStalled !== stalled) {
+        client.peer.recordingStalled = stalled;
+        changed = true;
+      }
+    }
+    if (changed) this.broadcast();
   }
   async start() {
     if (this.http) throw new Error('Already started');
@@ -398,6 +436,8 @@ export class EmbeddedServer {
     this.allowedOrigins = new Set([this.localOrigin, this.options.appOrigin]);
     if (this.options.publicUrl)
       this.allowedOrigins.add(new URL(this.options.publicUrl).origin);
+    this.healthTimer = setInterval(() => this.checkRecordingHealth(), 2000);
+    this.healthTimer.unref();
     this.idleTimer = setInterval(() => {
       if (!this.clients.size && Date.now() - this.lastEmpty > 60 * 60 * 1000)
         void this.close();
@@ -492,7 +532,7 @@ export class EmbeddedServer {
           };
           // A reconnect or new guest never inherits recording consent or recording.
           if (host && !returning)
-            this.recording = { ...this.recording, active: false };
+            this.stopRecording('Host session was replaced', true);
           this.send(c, {
             v: 1,
             type: 'welcome',
@@ -529,12 +569,71 @@ export class EmbeddedServer {
           this.broadcast();
           return;
         }
+        if (m.type === 'request-recording-exclusion') {
+          if (c.peer.role !== 'guest')
+            throw new Error('Guest permission required');
+          c.peer.exclusionRequested = true;
+          this.broadcast();
+          return;
+        }
+        if (m.type === 'recording-source-ready') {
+          if (c.peer.consent && !c.peer.recordingExempt && c.peer.admitted) {
+            c.peer.recordingIssue = false;
+            if (this.recording.active) {
+              await this.options.addParticipant?.({
+                id: c.peer.id,
+                name: c.peer.name,
+              });
+              this.expectedUploads.add(c.peer.id);
+              this.finishedUploads.delete(c.peer.id);
+            }
+          }
+          this.broadcast();
+          return;
+        }
         if (m.type === 'consent') {
-          c.peer.consent = m.allow;
-          if (m.allow && this.autoAdmit && !this.locked && !c.peer.admitted)
-            await this.admit(c);
-          if (!m.allow && c.peer.admitted)
-            this.recording = { ...this.recording, active: false };
+          if (!m.allow && m.cause === 'capture-error') {
+            c.peer.recordingIssue = true;
+            this.finishedUploads.add(c.peer.id);
+            await this.options.noteTrackIssue?.(
+              c.peer.id,
+              'Local recording or upload failed; other tracks continued',
+            );
+          } else if (
+            !m.allow &&
+            this.recording.active &&
+            c.peer.consent &&
+            !c.peer.recordingExempt
+          ) {
+            // A legacy client withdrawing consent leaves, never stops the host.
+            this.finishedUploads.add(c.peer.id);
+            this.removeClient(c);
+            ws.close(4003, 'Recording consent withdrawn; left studio');
+            return;
+          } else {
+            c.peer.consent = m.allow;
+            if (
+              m.allow &&
+              this.recording.active &&
+              c.peer.admitted &&
+              !c.peer.recordingExempt
+            ) {
+              await this.options.addParticipant?.({
+                id: c.peer.id,
+                name: c.peer.name,
+              });
+              this.expectedUploads.add(c.peer.id);
+              this.finishedUploads.delete(c.peer.id);
+            }
+            if (
+              m.allow &&
+              !c.peer.admitted &&
+              (c.awaitingRecordingConsent || (this.autoAdmit && !this.locked))
+            ) {
+              await this.admit(c);
+              c.awaitingRecordingConsent = false;
+            }
+          }
           this.broadcast();
           return;
         }
@@ -553,6 +652,28 @@ export class EmbeddedServer {
           return;
         }
         if (c.peer.role !== 'host') throw new Error('Host permission required');
+        if (m.type === 'recording-exclusion') {
+          const target = [...this.clients].find(
+            (p) =>
+              p.peer.id === m.peer &&
+              p.peer.role === 'guest' &&
+              p.authenticated,
+          );
+          if (!target) throw new Error('Guest unavailable');
+          const wasExempt = target.peer.recordingExempt;
+          target.peer.exclusionRequested = false;
+          target.peer.recordingExempt = m.allow;
+          if (m.allow && !target.peer.admitted) {
+            await this.admit(target);
+          }
+          if (!m.allow && wasExempt && this.recording.active) {
+            target.peer.consent = false;
+            target.peer.admitted = false;
+            target.awaitingRecordingConsent = true;
+          }
+          this.broadcast();
+          return;
+        }
         if (m.type === 'auto-admit') {
           this.autoAdmit = m.enabled;
           if (m.enabled && !this.locked)
@@ -560,7 +681,9 @@ export class EmbeddedServer {
               if (
                 peer.authenticated &&
                 !peer.peer.admitted &&
-                (!this.recording.active || peer.peer.consent)
+                (!this.recording.active ||
+                  peer.peer.consent ||
+                  peer.peer.recordingExempt)
               )
                 await this.admit(peer);
           this.broadcast();
@@ -591,31 +714,42 @@ export class EmbeddedServer {
             )
               throw new Error('Previous guest uploads are still pending');
           }
-          if (m.active && this.peers().filter((p) => p.admitted).length < 2)
-            throw new Error('A remote participant is required');
-          if (
-            m.active &&
-            this.peers()
-              .filter((p) => p.admitted)
-              .some((p) => !p.consent)
-          )
-            throw new Error('Every admitted participant must consent');
           if (m.active && !this.recording.active) {
             this.recordingStarted = Date.now();
             this.recordingPausedAt = 0;
             this.recordingPausedTotal = 0;
             this.expectedUploads = new Set(
               this.peers()
-                .filter((p) => p.admitted && p.role === 'guest')
+                .filter(
+                  (p) =>
+                    p.admitted &&
+                    p.role === 'guest' &&
+                    p.consent &&
+                    !p.recordingExempt &&
+                    !p.recordingIssue,
+                )
                 .map((p) => p.id),
             );
             this.finishedUploads.clear();
+            for (const peer of this.clients) {
+              if (
+                peer.peer.role === 'guest' &&
+                peer.peer.admitted &&
+                !peer.peer.consent &&
+                !peer.peer.recordingExempt
+              ) {
+                peer.peer.admitted = false;
+                peer.awaitingRecordingConsent = true;
+              }
+            }
           }
           if (m.active && m.paused && !this.recordingPausedAt)
             this.recordingPausedAt = Date.now();
           if (m.active && !m.paused && this.recordingPausedAt) {
             this.recordingPausedTotal += Date.now() - this.recordingPausedAt;
             this.recordingPausedAt = 0;
+            for (const client of this.clients)
+              client.lastPackageAt = Date.now();
           }
           if (!m.active && this.recording.active && !this.recordingPausedAt)
             this.recordingPausedAt = Date.now();
@@ -626,6 +760,17 @@ export class EmbeddedServer {
                 ? this.preparedTake || randomUUID()
                 : this.recording.takeId,
             paused: m.active && !!m.paused,
+            ...(!m.active
+              ? {
+                  stopReason:
+                    m.cause === 'capture-error'
+                      ? 'Host recording failed'
+                      : m.cause === 'capture-change'
+                        ? 'Host changed capture devices or screen sharing'
+                        : 'Stopped by the host',
+                  interrupted: m.cause === 'capture-error',
+                }
+              : {}),
           };
         } else if (m.type === 'lock') this.locked = m.locked;
         else {
@@ -634,7 +779,11 @@ export class EmbeddedServer {
           );
           if (target) {
             if (m.type === 'admit') {
-              if (this.recording.active && !target.peer.consent) {
+              if (
+                this.recording.active &&
+                !target.peer.consent &&
+                !target.peer.recordingExempt
+              ) {
                 this.send(c, {
                   v: 1,
                   type: 'error',
@@ -688,8 +837,22 @@ export class EmbeddedServer {
       if (key.split(':').includes(c.peer.id)) this.liveRoutes.delete(key);
     clearTimeout(c.timer);
     c.authenticated = false;
+    if (c.peer.role === 'guest') {
+      if (
+        this.expectedUploads.has(c.peer.id) &&
+        !this.finishedUploads.has(c.peer.id)
+      )
+        void this.options
+          .noteTrackIssue?.(
+            c.peer.id,
+            'Participant left before completing all recording uploads',
+          )
+          .catch(() => {});
+      this.finishedUploads.add(c.peer.id);
+    }
     this.clients.delete(c);
-    if (c.peer.role === 'host') this.stopRecording();
+    if (c.peer.role === 'host')
+      this.stopRecording('Host disconnected or left the studio', true);
     if (!this.clients.size) this.lastEmpty = Date.now();
     this.broadcast();
   }
@@ -698,10 +861,10 @@ export class EmbeddedServer {
       if (
         c.peer.admitted ||
         !c.authenticated ||
-        (this.recording.active && !c.peer.consent)
+        (this.recording.active && !c.peer.consent && !c.peer.recordingExempt)
       )
         return;
-      if (this.recording.active) {
+      if (this.recording.active && c.peer.consent && !c.peer.recordingExempt) {
         const take = this.recording.takeId;
         await this.options.addParticipant?.({
           id: c.peer.id,
@@ -755,7 +918,7 @@ export class EmbeddedServer {
           window = Date.now();
           messages = bytes = 0;
         }
-        if (++messages > 100 || (bytes += packet.length) > 600 * 1024)
+        if (++messages > 250 || (bytes += packet.length) > 600 * 1024)
           throw new Error('Live rate limit');
         if (!owner) {
           if (binary || packet.length > 256)
@@ -818,7 +981,8 @@ export class EmbeddedServer {
             socket.terminate();
             continue;
           }
-          if (socket.bufferedAmount > 32 * 1024) continue;
+          if (socket.bufferedAmount > (packet[0] === 2 ? 8192 : 64 * 1024))
+            continue;
           socket.send(routed, { binary: true });
         }
       } catch {
@@ -883,13 +1047,23 @@ export class EmbeddedServer {
           );
           if (!owner) throw new Error('Invalid media capability');
           clearTimeout(timer);
+          if (
+            this.recording.active &&
+            owner.peer.consent &&
+            !owner.peer.recordingExempt &&
+            !owner.peer.recordingIssue
+          )
+            this.finishedUploads.delete(owner.peer.id);
           reply({ type: 'ready' });
           return;
         }
         if (
           !owner.authenticated ||
-          !owner.peer.admitted ||
-          (!owner.peer.consent && this.recording.active)
+          (!owner.peer.admitted && !this.expectedUploads.has(owner.peer.id)) ||
+          (!owner.peer.consent &&
+            !owner.peer.recordingExempt &&
+            this.recording.active &&
+            !this.expectedUploads.has(owner.peer.id))
         )
           throw new Error('Recording consent and admission required');
         if (!binary) {
@@ -988,10 +1162,16 @@ export class EmbeddedServer {
               'Host could not persist this package. Check host storage and recording status.',
             );
           });
+        owner.lastPackageAt = Date.now();
+        if (owner.peer.recordingStalled) {
+          owner.peer.recordingStalled = false;
+          this.broadcast();
+        }
         const ack = JSON.stringify({
           type: 'ack',
           kind: meta.kind,
           sequence: meta.sequence,
+          ...(meta.epoch ? { epoch: meta.epoch } : {}),
           result,
           recording: this.recordingView(),
         });
@@ -1017,6 +1197,7 @@ export class EmbeddedServer {
   }
   async close() {
     this.closing = true;
+    clearInterval(this.healthTimer);
     clearInterval(this.idleTimer);
     const clients = [...this.clients];
     await Promise.all(

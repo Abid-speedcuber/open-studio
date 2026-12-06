@@ -20,8 +20,8 @@ Invitations contain bearer capabilities in URL fragments. Do not publish invitat
 
 ## Consent and OBS
 
-Source recording requires participant consent and shows a recording indicator. Withdrawing it stops the coordinated take. Saved files cannot be remotely revoked; hosts and guests should agree on retention and sharing. Other software can record received media independently.
+Source recording requires participant consent and shows a recording indicator. During a take, guests can request host-approved recording exclusion or leave to stop their own capture immediately. The interface shows that recording continues until exclusion is approved. If the host requires recording again, the guest must accept before rejoining recorded participation. Guest consent or device changes never stop the host’s take. Saved files cannot be remotely revoked; hosts and guests should agree on retention and sharing. Other software can record received media independently.
 
 OBS output is separately enabled and separately consented to by guests. It uses a loopback-only service and private solo/group links, which OBS may save in scene collections. Local viewers receive live media, not raw source packages or room/upload credentials. Disabling output, rotating links, closing the studio, or revoking permission expires the affected access. OBS can record or broadcast independently of Open Studio’s recording controls.
 
-Original microphone recording bypasses app voice effects by default. Processed recording is an explicit choice. Native capture options or device firmware can still affect the input. Local listening volume/deafen do not alter other participants’ originals or OBS output.
+Original microphone recording bypasses app voice effects by default. Processed recording is an explicit choice. Echo cancellation is enabled by default for speaker-safe calls and can affect the recorded input independently of app voice effects. It can be disabled for headphone/untreated capture. Other native capture options or device firmware can also affect the input. Local listening volume/deafen do not alter other participants’ originals or OBS output.

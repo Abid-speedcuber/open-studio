@@ -191,7 +191,10 @@ export class Room extends DurableObject<Env> {
       if (
         m.type === 'auto-admit' ||
         m.type === 'remind-consent' ||
-        m.type === 'obs-consent'
+        m.type === 'obs-consent' ||
+        m.type === 'request-recording-exclusion' ||
+        m.type === 'recording-exclusion' ||
+        m.type === 'recording-source-ready'
       )
         throw new Error('Requires the native host adapter');
       if (m.type === 'rename') {

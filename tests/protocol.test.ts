@@ -85,3 +85,36 @@ describe('signaling trust boundary', () => {
     expect(await digest(a)).not.toBe(a);
   });
 });
+
+it('preserves bounded capture-stop causes and rejects arbitrary cause values', () => {
+  expect(
+    parseClient(
+      JSON.stringify({
+        v: 1,
+        type: 'consent',
+        allow: false,
+        cause: 'capture-error',
+      }),
+    ),
+  ).toMatchObject({ cause: 'capture-error' });
+  expect(
+    parseClient(
+      JSON.stringify({
+        v: 1,
+        type: 'recording',
+        active: false,
+        cause: 'capture-change',
+      }),
+    ),
+  ).toMatchObject({ cause: 'capture-change' });
+  expect(() =>
+    parseClient(
+      JSON.stringify({
+        v: 1,
+        type: 'recording',
+        active: false,
+        cause: 'anything',
+      }),
+    ),
+  ).toThrow();
+});

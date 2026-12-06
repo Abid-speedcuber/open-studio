@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0
+
+- Host-owned takes continue through guest device changes, exclusion requests, capture failures and departure. Recording exclusion requires host approval; leaving stops the guest’s own capture.
+- Replaced repeated pending-backup scans with atomic IndexedDB byte accounting; existing backups migrate without deletion and new uploads do not rescan the backlog.
+- Capture changes create timestamped periods in the same take, with compilation and manual recovery support. Added per-track interruption/upload warnings.
+- Participant audio popups dismiss on outside taps, Escape or their options toggle, including mobile.
+- Replaced compatibility-relay audio scheduling with continuous AudioWorklet playback, bounded jitter buffering and startup/rebuffer fades. Prioritized voice over reduced-rate fallback video.
+- Enabled native echo cancellation independently of voice effects; migrated the previous raw preset’s unsafe speaker default once while preserving subsequent choices.
+- Persisted recording stop reasons and distinguished lost/replaced host sessions from intentional completion. Added host sleep prevention while a studio is running.
+- Fixed playback setup when an existing participant stream gains an audio track.
+
 ## 0.8.0
 
 - Separated device setup from studio-entry progress; media icons now reflect absent, disabled, ended and interrupted tracks. Fixed capture replacement stopping the newly installed track.

@@ -2,6 +2,7 @@ import { defaultVideo, type VideoQuality } from './quality';
 import type { NativeSegment } from '../../platform/src/index';
 /** Continuous local encoding. Timeslices are ordered stream fragments, not independent WebM files. */
 export class SourceCapture {
+  private epoch = crypto.randomUUID();
   private encoders: MediaRecorder[] = [];
   private videoClones = new Set<MediaStreamTrack>();
   private stopped = false;
@@ -82,6 +83,7 @@ export class SourceCapture {
             endMs,
             mime,
             container: 'webm-stream' as const,
+            epoch: this.epoch,
           };
           startMs = endMs;
           this.conversion = this.conversion

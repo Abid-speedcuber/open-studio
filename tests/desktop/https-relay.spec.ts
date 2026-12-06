@@ -1,20 +1,67 @@
 import { test, expect, _electron as electron } from '@playwright/test';
-import { mkdtemp, mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import {
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 test('relays actual call media and saves source recordings with WebRTC blocked', async ({
-  browser,
-}) => {
-  test.setTimeout(120000);
+  playwright,
+}, testInfo) => {
+  const soakMs = Number(process.env.STUDIO_RECORDING_SOAK_MS || 3500);
+  test.setTimeout(soakMs + 180000);
   const root = await mkdtemp(join(tmpdir(), 'studio-record-smoke-')),
     destination = join(root, 'recordings');
   await mkdir(destination);
+  const makeTone = (frequency: number) => {
+    const rate = 48000,
+      samples = rate * 2,
+      bytes = Buffer.alloc(44 + samples * 2);
+    bytes.write('RIFF');
+    bytes.writeUInt32LE(36 + samples * 2, 4);
+    bytes.write('WAVEfmt ', 8);
+    bytes.writeUInt32LE(16, 16);
+    bytes.writeUInt16LE(1, 20);
+    bytes.writeUInt16LE(1, 22);
+    bytes.writeUInt32LE(rate, 24);
+    bytes.writeUInt32LE(rate * 2, 28);
+    bytes.writeUInt16LE(2, 32);
+    bytes.writeUInt16LE(16, 34);
+    bytes.write('data', 36);
+    bytes.writeUInt32LE(samples * 2, 40);
+    for (let i = 0; i < samples; i++)
+      bytes.writeInt16LE(
+        Math.round(
+          0.15 * 32767 * Math.sin((2 * Math.PI * frequency * i) / rate),
+        ),
+        44 + i * 2,
+      );
+    return bytes;
+  };
+  const hostAudio = join(root, 'host.wav'),
+    guestAudio = join(root, 'guest.wav');
+  await Promise.all([
+    writeFile(hostAudio, makeTone(440)),
+    writeFile(guestAudio, makeTone(880)),
+  ]);
+  const browser = await playwright.chromium.launch({
+    args: [
+      '--use-fake-ui-for-media-stream',
+      '--use-fake-device-for-media-stream',
+      `--use-file-for-fake-audio-capture=${guestAudio}`,
+    ],
+  });
   const executablePath = process.env.STUDIO_DESKTOP_EXECUTABLE;
   const app = await electron.launch({
     executablePath,
     args: [
       '--use-fake-ui-for-media-stream',
       '--use-fake-device-for-media-stream',
+      `--use-file-for-fake-audio-capture=${hostAudio}`,
       `--user-data-dir=${join(root, 'profile')}`,
       ...(executablePath ? [] : ['.']),
     ],
@@ -22,8 +69,10 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
   const context = await browser.newContext({
     permissions: ['microphone', 'camera'],
   });
+  let host: import('@playwright/test').Page | undefined;
+  let guest: import('@playwright/test').Page | undefined;
   try {
-    const host = await app.firstWindow();
+    host = await app.firstWindow();
     await expect(
       host.getByRole('heading', { name: 'Studio setup' }),
     ).toBeVisible();
@@ -39,34 +88,10 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
       prefs.host.port = 0;
       prefs.notificationVolume = 0;
       prefs.voice.enabled = false;
+      prefs.echoCancellation = false;
       await window.studioDesktop!.savePreferences(prefs);
     });
     const blockWebRTC = () => {
-      const capture = navigator.mediaDevices.getUserMedia.bind(
-        navigator.mediaDevices,
-      );
-      navigator.mediaDevices.getUserMedia = async (constraints) => {
-        const stream = await capture(constraints);
-        if (constraints?.audio) {
-          // Deterministic non-silent input: Chromium's default fake mic is intermittent.
-          const ctx = new AudioContext(),
-            tone = ctx.createOscillator(),
-            gain = ctx.createGain(),
-            output = ctx.createMediaStreamDestination();
-          tone.frequency.value = 440;
-          gain.gain.value = 0.2;
-          tone.connect(gain).connect(output);
-          tone.start();
-          await ctx.resume();
-          for (const track of stream.getAudioTracks()) {
-            stream.removeTrack(track);
-            track.stop();
-          }
-          for (const track of output.stream.getAudioTracks())
-            stream.addTrack(track);
-        }
-        return stream;
-      };
       const Original = window.RTCPeerConnection;
       window.RTCPeerConnection = class extends Original {
         constructor() {
@@ -110,10 +135,68 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
       .click();
     await host.getByRole('button', { name: 'Invite', exact: true }).click();
     const invite = await host
-        .getByLabel('Guest invitation', { exact: true })
-        .inputValue(),
-      guest = await context.newPage();
+      .getByLabel('Guest invitation', { exact: true })
+      .inputValue();
+    guest = await context.newPage();
+    // Migrate an existing backlog without deleting it or repeatedly scanning it
+    // during new capture. Use a static same-origin document before app startup.
+    await guest.goto(new URL('/assets/third-party-notices.txt', invite).href);
+    await guest.evaluate(async () => {
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open('open-studio-pending-recordings', 2);
+        request.onupgradeneeded = () =>
+          request.result
+            .createObjectStore('packages', { keyPath: 'id' })
+            .createIndex('size', 'size');
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => {
+          const db = request.result,
+            tx = db.transaction('packages', 'readwrite');
+          const sessionId = crypto.randomUUID(),
+            participantId = crypto.randomUUID();
+          for (let i = 0; i < 250; i++)
+            tx.objectStore('packages').put({
+              id: 'previous:' + i,
+              size: 1024,
+              segment: {
+                sessionId,
+                participantId,
+                kind: 'audio',
+                sequence: i,
+                startMs: i * 1000,
+                endMs: (i + 1) * 1000,
+                mime: 'audio/webm',
+                container: 'webm-stream',
+                bytes: new ArrayBuffer(1024),
+              },
+            });
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onabort = () => {
+            db.close();
+            reject(tx.error);
+          };
+        };
+      });
+    });
     await guest.addInitScript(() => {
+      const timing = { count: 0, total: 0, max: 0 };
+      (window as unknown as { storageTiming: typeof timing }).storageTiming =
+        timing;
+      const transact = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function (stores, mode, options) {
+        const start = performance.now(),
+          tx = transact.call(this, stores, mode, options);
+        tx.addEventListener('complete', () => {
+          const ms = performance.now() - start;
+          timing.count++;
+          timing.total += ms;
+          timing.max = Math.max(timing.max, ms);
+        });
+        return tx;
+      };
       const Original = window.WebSocket;
       window.WebSocket = class extends Original {
         constructor(url: string | URL, protocols?: string | string[]) {
@@ -133,6 +216,7 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
     await guest
       .getByRole('checkbox', { name: 'Voice enhancement', exact: true })
       .uncheck();
+    await guest.getByRole('checkbox', { name: /Echo cancellation/ }).uncheck();
     await guest
       .getByRole('button', { name: 'Close settings', exact: true })
       .click();
@@ -151,17 +235,29 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
         page.getByText('Connected · host relay', { exact: true }),
       ).toBeVisible({ timeout: 20000 });
       await expect
-        .poll(() =>
-          page.evaluate(() => {
-            const live = (
-              window as unknown as {
-                relayTest: { audio: number; video: number };
-              }
-            ).relayTest;
-            return live.audio > 20 && live.video > 3;
-          }),
+        .poll(
+          () =>
+            page.evaluate(() => {
+              const live = (
+                window as unknown as {
+                  relayTest: { audio: number; video: number };
+                }
+              ).relayTest;
+              return live.audio > 20 && live.video > 3;
+            }),
+          { timeout: 20000 },
         )
-        .toBe(true);
+        .toBe(true)
+        .catch(async (error) => {
+          console.log(
+            'Relay packet diagnostic',
+            page === host ? 'host' : 'guest',
+            await page.evaluate(
+              () => (window as unknown as { relayTest: unknown }).relayTest,
+            ),
+          );
+          throw error;
+        });
       // Inspect decoded remote output rather than only counting received bytes.
       const media = await page.evaluate(async () => {
         const remote = document.querySelectorAll(
@@ -205,9 +301,11 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
       guest.getByText('Connected · host relay', { exact: true }),
     ).toBeVisible({ timeout: 10000 });
     await expect(host.locator('article.tile')).toHaveCount(2);
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
+    const consent = guest.getByLabel(
+      'Allow the host to record my call audio and video',
+    );
+    await consent.click();
+    await expect(consent).toBeChecked();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
     ).toBeEnabled({ timeout: 15000 });
@@ -233,22 +331,80 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
     await expect(guest.locator('header .recording-chip')).toContainText(
       'RECORDING',
     );
-    await host.waitForTimeout(3500);
+    for (let elapsed = 0; elapsed < soakMs; elapsed += 10000) {
+      await host.waitForTimeout(Math.min(10000, soakMs - elapsed));
+      await expect(host.locator('header .recording-chip')).toContainText(
+        'RECORDING',
+      );
+      await expect(guest.locator('header .recording-chip')).toContainText(
+        'RECORDING',
+      );
+      if (elapsed < 20000 || elapsed % 60000 === 0)
+        console.log(
+          'Guest queue',
+          await guest.evaluate(() => ({
+            upload: document.querySelector('.stage .compile-strip')
+              ?.textContent,
+            timing: (window as unknown as { storageTiming: unknown })
+              .storageTiming,
+          })),
+        );
+      if (elapsed && elapsed % 60000 === 0)
+        console.log(
+          'Recording soak:',
+          Math.round(elapsed / 1000),
+          'seconds, still recording',
+        );
+    }
     await host
       .getByRole('button', { name: 'Stop recording', exact: true })
       .click();
     await expect(host.getByText('Take saved', { exact: true })).toBeVisible({
-      timeout: 30000,
+      timeout: 90000,
     });
     await expect(
       guest.getByText('Saved on host', { exact: true }),
     ).toBeVisible();
+    const backups = await guest.evaluate(
+      async () =>
+        new Promise<{ count: number; bytes: number }>((resolve, reject) => {
+          const open = indexedDB.open('open-studio-pending-recordings', 3);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result,
+              tx = db.transaction(['packages', 'metadata']);
+            const count = tx.objectStore('packages').count(),
+              bytes = tx.objectStore('metadata').get('bytes');
+            tx.oncomplete = () => {
+              db.close();
+              resolve({ count: count.result, bytes: bytes.result });
+            };
+            tx.onabort = () => {
+              db.close();
+              reject(tx.error);
+            };
+          };
+        }),
+    );
+    expect(backups).toEqual({ count: 250, bytes: 250 * 1024 });
     const take = (await readdir(destination))[0],
       directory = join(destination, take);
     const manifest = JSON.parse(
       await readFile(join(directory, 'session.json'), 'utf8'),
     );
     expect(manifest.state).toBe('saved');
+    expect(manifest.stopReason).toBe('Stopped by the host');
+    if (process.env.STUDIO_MIN_RECORDING_BYTES)
+      expect(manifest.bytes).toBeGreaterThan(
+        Number(process.env.STUDIO_MIN_RECORDING_BYTES),
+      );
+    console.log(
+      'Take persisted:',
+      manifest.bytes,
+      'bytes;',
+      manifest.segments,
+      'packages',
+    );
     expect(manifest.participants).toHaveLength(2);
     const entries = (await readFile(join(directory, 'segments.jsonl'), 'utf8'))
       .trim()
@@ -269,10 +425,53 @@ test('relays actual call media and saves source recordings with WebRTC blocked',
       .getByRole('button', { name: 'Leave studio', exact: true })
       .click();
     await host.getByRole('button', { name: 'End studio', exact: true }).click();
+  } catch (error) {
+    for (const [name, page] of [
+      ['host', host],
+      ['guest', guest],
+    ] as const) {
+      if (!page) continue;
+      const diagnostic = await page
+        .evaluate(async () => ({
+          status: document.querySelector('.recording-deck')?.textContent,
+          upload: [...document.querySelectorAll('.stage .compile-strip')].map(
+            (node) => node.textContent,
+          ),
+          error: document.querySelector('.alert-bar')?.textContent,
+          pending: await new Promise((resolve) => {
+            const request = indexedDB.open('open-studio-pending-recordings');
+            request.onsuccess = () => {
+              const db = request.result;
+              if (!db.objectStoreNames.contains('packages')) {
+                db.close();
+                resolve(0);
+                return;
+              }
+              const count = db
+                .transaction('packages')
+                .objectStore('packages')
+                .count();
+              count.onsuccess = () => {
+                resolve(count.result);
+                db.close();
+              };
+            };
+            request.onerror = () => resolve(-1);
+          }),
+        }))
+        .catch(() => ({ unavailable: true }));
+      console.log(name + ' recording diagnostic', JSON.stringify(diagnostic));
+      await testInfo.attach(name + '-recording-diagnostic', {
+        body: JSON.stringify(diagnostic),
+        contentType: 'application/json',
+      });
+    }
+    throw error;
   } finally {
-    await context.close();
     await app.evaluate(({ app }) => app.exit(0)).catch(() => {});
     await app.close().catch(() => {});
+    await context.close();
+    await browser.close();
     await rm(root, { recursive: true, force: true });
   }
 });

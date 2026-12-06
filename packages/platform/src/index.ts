@@ -24,6 +24,7 @@ export type NativeSegment = {
   kind: 'audio' | 'video';
   sequence: number;
   container?: 'webm-stream';
+  epoch?: string;
   startMs: number;
   endMs: number;
   mime: string;
@@ -130,6 +131,7 @@ export interface DesktopBridge {
   }>;
   failRecording(message: string): Promise<void>;
   finishRecording(failure?: string): Promise<{
+    trackIssues?: string[];
     state: string;
     error?: string;
     bytes: number;

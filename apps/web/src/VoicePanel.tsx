@@ -254,7 +254,8 @@ export function VoicePanel({
                 ...current,
                 voice: structuredClone(selected.settings),
                 noiseSuppression: selected.settings.denoise === 'browser',
-                echoCancellation: !['raw', 'music'].includes(selected.id),
+                echoCancellation:
+                  selected.id === 'music' ? false : current.echoCancellation,
                 autoGainControl: false,
               }));
           }}
@@ -301,7 +302,7 @@ export function VoicePanel({
       <div className="toggle-list">
         {(
           [
-            ['echoCancellation', 'Echo cancellation'],
+            ['echoCancellation', 'Echo cancellation · speaker protection'],
             ['autoGainControl', 'Browser automatic gain'],
           ] as const
         ).map(([key, label]) => (
@@ -320,9 +321,10 @@ export function VoicePanel({
         ))}
       </div>
       <p className="hint">
-        Headphones reduce echo. Original sound also needs native echo
-        cancellation and automatic gain off; device firmware may still process
-        capture.
+        Echo cancellation works independently of RNNoise and stays on with raw
+        call audio. For isolated headphone recording, original sound also needs
+        native echo cancellation and automatic gain off; device firmware may
+        still process capture.
       </p>
       <details>
         <summary>Fine-tune your sound</summary>

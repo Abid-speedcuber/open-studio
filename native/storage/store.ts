@@ -24,6 +24,7 @@ export type Segment = {
   kind: 'audio' | 'video';
   sequence: number;
   container?: 'webm-stream';
+  epoch?: string;
   startMs: number;
   endMs: number;
   mime: string;
@@ -40,6 +41,8 @@ type Manifest = {
   participants: CaptureParticipant[];
   error?: string;
   directorySync: boolean;
+  stopReason?: string;
+  trackIssues?: string[];
 };
 export type Recovery = {
   id: string;
@@ -225,9 +228,10 @@ export class RecordingStore {
       !current.manifest.participants.some((p) => p.id === s.participantId)
     )
       throw new Error('Unauthorized recording session or participant');
-    const key = `${s.participantId}_${s.kind}`;
+    const key = `${s.participantId}_${s.kind}${s.epoch ? '_' + s.epoch : ''}`;
     if (
       (s.container !== undefined && s.container !== 'webm-stream') ||
+      (s.epoch !== undefined && !id(s.epoch)) ||
       !['audio', 'video'].includes(s.kind) ||
       !Number.isSafeInteger(s.sequence) ||
       s.sequence !== (current.sequences.get(key) || 0) ||
@@ -291,6 +295,7 @@ export class RecordingStore {
         endMs: s.endMs,
         mime: s.mime,
         ...(s.container ? { container: s.container } : {}),
+        ...(s.epoch ? { epoch: s.epoch } : {}),
         bytes: s.bytes.byteLength,
         sha256,
       };
@@ -361,6 +366,22 @@ export class RecordingStore {
       await file.close();
     }
   }
+  noteTrackIssue(participantId: string, message: string) {
+    const task = this.chain.then(async () => {
+      const current = this.current;
+      if (!current) return;
+      current.manifest.trackIssues ||= [];
+      const note = `${participantId}: ${message.slice(0, 160)}`;
+      if (
+        current.manifest.trackIssues.length < 200 &&
+        !current.manifest.trackIssues.includes(note)
+      )
+        current.manifest.trackIssues.push(note);
+      await atomicJson(current.directory, 'session.json', current.manifest);
+    });
+    this.chain = task.catch(() => {});
+    return task;
+  }
   async fail(message: string) {
     await this.chain;
     if (!this.current) throw new Error('No recording');
@@ -372,10 +393,16 @@ export class RecordingStore {
       this.current.manifest,
     );
   }
-  async finish() {
+  async finish(outcome?: { stopReason?: string; interrupted?: boolean }) {
     await this.chain;
     const current = this.current;
     if (!current) throw new Error('No recording to finalize');
+    if (outcome?.stopReason)
+      current.manifest.stopReason = outcome.stopReason.slice(0, 200);
+    if (outcome?.interrupted && current.manifest.state !== 'error') {
+      current.manifest.state = 'error';
+      current.manifest.error = outcome.stopReason || 'Recording interrupted';
+    }
     if (current.manifest.state === 'recording')
       current.manifest.state = 'saved';
     await atomicJson(current.directory, 'session.json', current.manifest);
@@ -421,7 +448,9 @@ export class RecordingStore {
             sha256: string;
           };
           if (
-            !/^[a-f0-9-]{36}_(audio|video)_\d{8}\.webm$/.test(e.file) ||
+            !/^[a-f0-9-]{36}_(audio|video)_(?:[a-f0-9-]{36}_)?\d{8}\.webm$/.test(
+              e.file,
+            ) ||
             !Number.isSafeInteger(e.bytes) ||
             e.bytes < 1 ||
             e.bytes > MAX_SEGMENT_BYTES ||

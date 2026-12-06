@@ -12,7 +12,7 @@ Open Studio is an early preview. Keep the original packages and test your device
 
 - Separate participant audio/video capture, continuously uploaded to the host.
 - Start, pause, resume, markers, recovery, and WAV plus WebM/MP4 exports.
-- Raw audio by default; optional RNNoise, EQ, expansion, compression, and limiting.
+- Raw voice effects by default, echo protection for calls, and optional RNNoise, EQ, expansion, compression, and limiting.
 - Browser guests, optional devices, admission controls, consent reminders, and short reconnects.
 - Private in-app ngrok setup or your own HTTPS reverse proxy.
 - OBS director with solo feeds, group scenes, and separate guest output consent.
@@ -42,7 +42,7 @@ Each participant captures Opus audio and VP8 video on their own device. Packages
 
 Pending guest storage is bounded to 128 MiB per browser origin, with a 32 MiB capture queue. Keep the guest page open until uploads finish. On failure, use **Download pending packages**; browser storage is not a guarantee against eviction, clearing data, or losing the newest unfinished fragment. Full reload does not automatically resume an old upload session.
 
-Host folders retain original packages and metadata. Each take also includes `compile-recording.sh` (Linux) or `compile-recording.bat` (Windows), compiler helpers, and `COMPILING.txt`. Run the script later if you forgot to compile. Exports go into a new `export-*` directory without overwriting originals. Optional flags: `--mp4`, `--webm`, or `--interrupted` after closing a crashed studio. Older takes receive scripts when their destination is opened.
+Host folders retain original packages and metadata, including the recording stop reason. Lost host sessions are marked incomplete rather than presented as a normal completed take. Each take also includes `compile-recording.sh` (Linux) or `compile-recording.bat` (Windows), compiler helpers, and `COMPILING.txt`. Run the script later if you forgot to compile. Exports go into a new `export-*` directory without overwriting originals. Optional flags: `--mp4`, `--webm`, or `--interrupted` after closing a crashed studio. Older takes receive scripts when their destination is opened.
 
 The app can inspect interrupted takes. To merge a guest’s `.ospack` backup into its matching host take, close the studio and use:
 
@@ -52,7 +52,7 @@ python3 scripts/recover-pending.py guest.ospack --recordings /path/to/recordings
 
 For a crash-interrupted manifest still marked recording, add `--interrupted` only after closing the host. Preserve all originals before recovery.
 
-Raw is the default for new profiles; existing choices are retained. **Settings → Voice & sound** enables live processing. Saved microphone tracks remain original unless processed recording is selected. “Original” is still Opus-compressed and may include device firmware processing; exporting WAV does not make the original capture lossless.
+Added voice effects are off by default. Echo cancellation is independently enabled for speaker calls; turn it off in Voice & sound when using headphones and requiring untreated capture. Upgrading from 0.8 enables speaker protection once for the old raw default, then remembers your choice. **Settings → Voice & sound** enables live processing. Saved microphone tracks remain original unless processed recording is selected. “Original” is still Opus-compressed and may include device firmware processing; exporting WAV does not make the original capture lossless.
 
 ## Live podcasts with OBS
 
@@ -87,9 +87,9 @@ See [building and development](docs/BUILDING.md) for native dependencies, Window
 
 ## Current limits
 
-Direct WebRTC is preferred; remote studios use optional public STUN and can fall back to the host’s HTTPS compatibility relay. That fallback uses reduced-resolution video and is not a full-quality broadcast transport. Host hardware, upload bandwidth, network restrictions, and tunnel-provider limits affect the call. Numerical end-to-end latency improvements have not been established.
+Direct WebRTC is preferred; remote studios use optional public STUN and can fall back to the host’s HTTPS compatibility relay. That fallback uses reduced-resolution video at up to 15 fps and a bounded audio jitter buffer; it is not a full-quality broadcast transport. Host hardware, upload bandwidth, network restrictions, and tunnel-provider limits affect the call. Numerical end-to-end latency improvements have not been established.
 
-Recordings are compressed, source clocks are not drift-corrected, and multi-hour/crash/device testing is still limited. Short signaling interruptions retain identity for up to 60 seconds; a full reload is a fresh join. Device/screen replacement may finish the current take after confirmation. Changing storage folders leaves the active take in its original folder and applies the new location to subsequent takes.
+Recordings are compressed, source clocks are not drift-corrected, and multi-hour/crash/device testing is still limited. Short signaling interruptions retain identity for up to 60 seconds; a full reload is a fresh join. Device/screen changes split only that person’s local track into timestamped capture periods; the host’s take keeps running. Guests can ask the host for recording exclusion or leave; they cannot stop the take. An upload or source failure marks that track for attention while other tracks continue. Changing storage folders leaves the active take in its original folder and applies the new location to subsequent takes.
 
 Tunnel/reverse-proxy providers that terminate TLS can access uploads and compatibility-relay media. Those routes have no extra application-layer end-to-end encryption. See [privacy](PRIVACY.md).
 

@@ -8,6 +8,7 @@ import {
   parseServer,
   type ClientMessage,
   type Participant,
+  type RecordingState,
 } from '../../../packages/protocol/src/index';
 import { LiveRelay } from '../../../packages/rtc/src/live';
 import { Peer, type PeerStats } from '../../../packages/rtc/src/index';
@@ -34,14 +35,11 @@ export interface View {
   status: string;
   locked: boolean;
   error: string;
-  recording?: {
-    active: boolean;
-    takeId: string;
-    paused?: boolean;
-    elapsedMs?: number;
-    revision?: number;
-  };
+  recording?: RecordingState;
   selfConsent?: boolean;
+  selfExempt?: boolean;
+  exclusionRequested?: boolean;
+  recordingIssue?: boolean;
   recordingUpload?: string;
   autoAdmit?: boolean;
   obsActive?: boolean;
@@ -60,6 +58,9 @@ export class Session {
   private video: VideoQuality = defaultVideo;
   private source?: SourceCapture;
   private upload?: GuestUpload;
+  private changingCapture = false;
+  private captureFloor = 0;
+  private recordingAt = performance.now();
   private sourceTake = '';
   private finishedTakes = new Set<string>();
   private sourceWork: Promise<void> = Promise.resolve();
@@ -182,7 +183,7 @@ export class Session {
                 entry.peer.close();
                 entry.remote.stream = stream;
                 entry.remote.stats = {
-                  route: 'host relay · 320×180 / up to 30 fps',
+                  route: 'host relay · 320×180 / up to 15 fps',
                 };
                 this.emit();
               },
@@ -227,11 +228,17 @@ export class Session {
         )?.obsConsent;
         if (
           (m.recording?.revision ?? 0) >= (this.view.recording?.revision ?? 0)
-        )
+        ) {
           this.view.recording = m.recording;
+          this.recordingAt = performance.now();
+        }
         this.view.selfConsent = m.peers.find(
           (p) => p.id === this.self,
         )?.consent;
+        const own = m.peers.find((p) => p.id === this.self);
+        this.view.selfExempt = own?.recordingExempt;
+        this.view.exclusionRequested = own?.exclusionRequested;
+        this.view.recordingIssue = own?.recordingIssue;
         this.view.locked = m.locked;
         this.view.status = m.peers.find((p) => p.id === this.self)?.admitted
           ? 'In studio'
@@ -290,41 +297,85 @@ export class Session {
     this.relay = undefined;
     this.peers.clear();
     this.roster = [];
-    this.view.recording = { active: false, takeId: '' };
+    this.view.recording = {
+      ...this.view.recording,
+      active: false,
+      takeId: this.view.recording?.takeId || '',
+      stopReason: message.slice(0, 200),
+      interrupted: true,
+    };
     this.syncCapture();
     this.view.status = 'Disconnected';
     this.view.error = message;
     this.emit();
   }
 
-  private syncCapture() {
-    if (this.access.role !== 'guest' || !this.mediaToken) return;
+  private recordingTime() {
     const recording = this.view.recording;
+    return (
+      (recording?.elapsedMs || 0) +
+      (recording?.active && !recording.paused
+        ? performance.now() - this.recordingAt
+        : 0)
+    );
+  }
+  private syncCapture() {
+    if (this.stopped || this.access.role !== 'guest' || !this.mediaToken)
+      return;
+    const recording = this.view.recording;
+    const own = this.roster.find((p) => p.id === this.self);
     const eligible =
       !!recording?.active &&
-      this.roster.some((p) => p.id === this.self && p.admitted && p.consent);
+      !!own?.admitted &&
+      !!own.consent &&
+      !own.recordingExempt &&
+      !own.recordingIssue;
     this.sourceWork = this.sourceWork
       .then(async () => {
+        if (this.changingCapture && recording?.active) return;
         if (
           this.source &&
           (!eligible || this.sourceTake !== recording?.takeId)
         ) {
-          const source = this.source,
-            upload = this.upload!,
-            take = this.sourceTake;
+          const source = this.source;
           this.source = undefined;
           void this.wakeLock?.release();
           this.wakeLock = undefined;
-          this.finishedTakes.add(take);
           this.view.recordingUpload = 'Uploading final packages';
           this.emit();
           try {
             await source.stop();
-            await upload.finish(take);
+            this.captureFloor = Math.max(this.captureFloor, source.timeMs());
+          } catch (error) {
+            this.fail(error);
+          }
+          if (this.upload) {
+            try {
+              await this.upload.finish(this.sourceTake);
+            } catch (error) {
+              this.fail(error);
+            } finally {
+              this.upload.close();
+              this.upload = undefined;
+            }
+          }
+          if (!recording?.active) this.finishedTakes.add(this.sourceTake);
+          this.view.recordingUpload = own?.recordingExempt
+            ? 'Excluded from recording by host'
+            : own?.recordingIssue
+              ? 'Your recording is interrupted · saved packages retained'
+              : 'Saved on host';
+          this.emit();
+        }
+        if (!recording?.active && this.upload && !this.source) {
+          const upload = this.upload;
+          this.upload = undefined;
+          try {
+            await upload.finish(this.sourceTake);
+            this.finishedTakes.add(this.sourceTake);
             this.view.recordingUpload = 'Saved on host';
           } finally {
             upload.close();
-            this.upload = undefined;
           }
           this.emit();
         }
@@ -334,28 +385,31 @@ export class Session {
           recording &&
           !this.finishedTakes.has(recording.takeId)
         ) {
+          if (this.sourceTake !== recording.takeId) this.captureFloor = 0;
           this.sourceTake = recording.takeId;
-          const upload = new GuestUpload(
-            this.access.endpoint || signalingUrl,
-            this.access.id,
-            this.mediaToken,
-            (pending) => {
-              this.view.pendingPackages = pending;
-              this.emit();
-            },
-            (recording) => {
-              if (
-                recording.takeId === this.sourceTake &&
-                (recording.revision ?? 0) >=
-                  (this.view.recording?.revision ?? 0)
-              ) {
-                this.view.recording = recording;
-                this.syncCapture();
+          const upload =
+            this.upload ||
+            new GuestUpload(
+              this.access.endpoint || signalingUrl,
+              this.access.id,
+              this.mediaToken,
+              (pending) => {
+                this.view.pendingPackages = pending;
                 this.emit();
-              }
-            },
-            (error) => this.source?.abort(error),
-          );
+              },
+              (state) => {
+                if (
+                  state.takeId === this.sourceTake &&
+                  (state.revision ?? 0) >= (this.view.recording?.revision ?? 0)
+                ) {
+                  this.view.recording = state;
+                  this.recordingAt = performance.now();
+                  this.syncCapture();
+                  this.emit();
+                }
+              },
+              (error) => this.source?.abort(error),
+            );
           this.upload = upload;
           const source = new SourceCapture(
             recording.takeId,
@@ -364,13 +418,20 @@ export class Session {
               ...(this.recordingAudio
                 ? [this.recordingAudio]
                 : this.stream.getAudioTracks()),
-              ...this.stream.getVideoTracks(),
+              ...this.stream
+                .getVideoTracks()
+                .filter((track) => track.readyState === 'live'),
             ]),
-            recording.elapsedMs || 0,
+            Math.max(this.recordingTime(), this.captureFloor),
             (segment) => upload.write(segment),
             (error) => {
               this.fail(error);
-              this.send({ v: 1, type: 'consent', allow: false });
+              this.send({
+                v: 1,
+                type: 'consent',
+                allow: false,
+                cause: 'capture-error',
+              });
             },
             this.video,
           );
@@ -394,6 +455,41 @@ export class Session {
           'Upload incomplete · pending packages retained on this device';
         this.fail(error);
       });
+  }
+  async beginCaptureChange() {
+    this.changingCapture = true;
+    const task = this.sourceWork.then(async () => {
+      const source = this.source;
+      this.source = undefined;
+      if (source)
+        try {
+          await source.stop();
+          this.captureFloor = Math.max(this.captureFloor, source.timeMs());
+        } catch (error) {
+          this.fail(error);
+        }
+      if (this.upload)
+        try {
+          await this.upload.flush();
+        } catch (error) {
+          this.fail(error);
+          this.upload.close();
+          this.upload = undefined;
+        }
+    });
+    this.sourceWork = task.catch((error) => this.fail(error));
+    await task;
+  }
+  async endCaptureChange() {
+    if (!this.changingCapture || this.stopped) return;
+    this.changingCapture = false;
+    if (this.view.recordingIssue)
+      this.send({ v: 1, type: 'recording-source-ready' });
+    this.syncCapture();
+    await this.sourceWork;
+  }
+  silenceCapture() {
+    this.source?.setVideoEnabled(false);
   }
   private reconcile() {
     const admitted = this.roster.find((p) => p.id === this.self)?.admitted;
@@ -490,10 +586,6 @@ export class Session {
     this.recordingAudio = track;
   }
   async replaceTrack(track: MediaStreamTrack) {
-    if (this.view.recording?.active)
-      throw new Error(
-        'Stop recording before changing capture devices or screen sharing',
-      );
     await Promise.all(
       [...this.peers.values()]
         .filter((p) => !p.relayed)
@@ -507,15 +599,20 @@ export class Session {
     await this.relay?.updateStream(this.stream);
   }
   private async pollStats() {
-    for (const { peer, remote, relayed } of this.peers.values())
+    for (const entry of this.peers.values())
       try {
-        if (relayed) continue;
+        const { peer, remote } = entry;
+        if (entry.relayed) continue;
         await peer.setVideoOutput(
           !!this.view.obsActive &&
             !!this.view.obsConsent &&
             remote.participant.role === 'host',
         );
-        remote.stats = await peer.stats();
+        const stats = await peer.stats();
+        // A pending direct getStats may finish after fallback replaced/closed it.
+        // Never overwrite the active relay's diagnostics with that stale result.
+        if (this.peers.get(remote.participant.id) === entry && !entry.relayed)
+          remote.stats = stats;
       } catch {
         /* A closed peer has no stats. */
       }
@@ -539,18 +636,6 @@ export class Session {
             ? this.stream
             : this.peers.get(p.id)?.remote.stream,
       }));
-  }
-  async finishCaptureChange() {
-    this.send({ v: 1, type: 'consent', allow: false });
-    const deadline = Date.now() + 10000;
-    while (this.view.recording?.active) {
-      if (Date.now() > deadline)
-        throw new Error(
-          'Could not end the take. Reconnect before changing capture.',
-        );
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    await this.prepareLeave();
   }
   async prepareLeave() {
     await this.sourceWork;

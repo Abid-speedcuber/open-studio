@@ -1,11 +1,11 @@
 import workletUrl from './live.worklet.ts?worker&url';
+import playbackUrl from './playback.worklet.ts?worker&url';
 
 type Receiver = {
   stream: MediaStream;
   audio: MediaStreamAudioDestinationNode;
   canvas: HTMLCanvasElement;
-  nextAudio: number;
-  queued: Set<AudioBufferSourceNode>;
+  playback: AudioWorkletNode;
   painting: boolean;
   lastSeen: number;
 };
@@ -87,6 +87,7 @@ export class LiveRelay {
           const existing = this.routes.has(id);
           this.routes.add(id);
           this.requested.add(id);
+          if (existing) return;
           void this.start()
             .then(() => {
               if (this.stopped || !this.routes.has(id)) return;
@@ -124,7 +125,10 @@ export class LiveRelay {
   private start() {
     return (this.starting ||= (async () => {
       this.context = this.getContext();
-      await this.context.audioWorklet.addModule(workletUrl);
+      await Promise.all([
+        this.context.audioWorklet.addModule(workletUrl),
+        this.context.audioWorklet.addModule(playbackUrl),
+      ]);
       if (this.stopped) return;
       this.encoder = new AudioWorkletNode(this.context, 'studio-live-audio');
       this.silent = this.context.createGain();
@@ -133,7 +137,7 @@ export class LiveRelay {
       this.encoder.port.onmessage = (
         event: MessageEvent<{ bytes: ArrayBuffer; time: number }>,
       ) => {
-        if (this.context!.currentTime - event.data.time > 0.15) return;
+        if (this.context!.currentTime - event.data.time > 0.5) return;
         if (
           !this.stream
             .getAudioTracks()
@@ -143,7 +147,7 @@ export class LiveRelay {
         this.send(1, new Uint8Array(event.data.bytes));
       };
       await this.updateStream(this.stream);
-      this.videoTimer = setInterval(() => void this.sendVideo(), 1000 / 30);
+      this.videoTimer = setInterval(() => void this.sendVideo(), 1000 / 15);
     })());
   }
   async updateStream(stream: MediaStream) {
@@ -209,10 +213,14 @@ export class LiveRelay {
     this.painting = true;
     try {
       ctx.drawImage(this.video, 0, 0, 320, 180);
-      const blob = await new Promise<Blob | null>((resolve) =>
+      let blob = await new Promise<Blob | null>((resolve) =>
         this.canvas.toBlob(resolve, 'image/jpeg', 0.55),
       );
-      if (blob && blob.size <= 48 * 1024)
+      if (blob && blob.size > 12 * 1024)
+        blob = await new Promise<Blob | null>((resolve) =>
+          this.canvas.toBlob(resolve, 'image/jpeg', 0.15),
+        );
+      if (blob && blob.size <= 12 * 1024)
         this.send(2, new Uint8Array(await blob.arrayBuffer()));
     } finally {
       this.painting = false;
@@ -224,11 +232,17 @@ export class LiveRelay {
     let receiver = this.receivers.get(id);
     if (!receiver) {
       const audio = this.context!.createMediaStreamDestination();
+      const playback = new AudioWorkletNode(
+        this.context!,
+        'studio-live-playback',
+        { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] },
+      );
+      playback.connect(audio);
       const canvas = document.createElement('canvas');
       canvas.width = 320;
       canvas.height = 180;
       canvas.getContext('2d')!.fillRect(0, 0, 320, 180);
-      const video = canvas.captureStream(30);
+      const video = canvas.captureStream(15);
       receiver = {
         audio,
         canvas,
@@ -236,8 +250,7 @@ export class LiveRelay {
           ...audio.stream.getAudioTracks(),
           ...video.getVideoTracks(),
         ]),
-        nextAudio: 0,
-        queued: new Set(),
+        playback,
         painting: false,
         lastSeen: performance.now(),
       };
@@ -264,32 +277,8 @@ export class LiveRelay {
         this.state(id, 'Host relay · enable sound');
         return;
       }
-      const pcm = new DataView(data, 37),
-        buffer = ctx.createBuffer(1, 320, 16000),
-        channel = buffer.getChannelData(0);
-      for (let i = 0; i < 320; i++)
-        channel[i] = pcm.getInt16(i * 2, true) / 32768;
-      if (
-        receiver.nextAudio < ctx.currentTime ||
-        receiver.nextAudio > ctx.currentTime + 0.25
-      ) {
-        for (const source of receiver.queued) {
-          source.stop();
-          source.disconnect();
-        }
-        receiver.queued.clear();
-        receiver.nextAudio = ctx.currentTime + 0.06;
-      }
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(receiver.audio);
-      receiver.queued.add(source);
-      source.onended = () => {
-        receiver.queued.delete(source);
-        source.disconnect();
-      };
-      source.start(receiver.nextAudio);
-      receiver.nextAudio += buffer.duration;
+      const pcm = data.slice(37);
+      receiver.playback.port.postMessage(pcm, [pcm]);
       this.state(id, 'Connected · host relay');
     } else if (kind === 2 && !receiver.painting) {
       receiver.painting = true;
@@ -329,10 +318,9 @@ export class LiveRelay {
     this.routes.delete(peer);
     const receiver = this.receivers.get(peer);
     if (receiver) {
-      for (const source of receiver.queued) {
-        source.stop();
-        source.disconnect();
-      }
+      receiver.playback.port.postMessage('stop');
+      receiver.playback.port.close();
+      receiver.playback.disconnect();
       receiver.audio.disconnect();
       receiver.stream.getTracks().forEach((track) => track.stop());
       this.receivers.delete(peer);

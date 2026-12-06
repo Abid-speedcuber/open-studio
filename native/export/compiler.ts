@@ -18,6 +18,7 @@ type Entry = {
   kind: 'audio' | 'video';
   sequence: number;
   container?: 'webm-stream';
+  epoch?: string;
   startMs: number;
   endMs: number;
   bytes: number;
@@ -93,6 +94,7 @@ export class RecordingCompiler {
       )
         throw new Error('Invalid session participants');
       const groups = new Map<string, Entry[]>();
+      const epochSequences = new Map<string, number>();
       const journal = await open(
         join(directory, 'segments.jsonl'),
         constants.O_RDONLY | constants.O_NOFOLLOW,
@@ -108,9 +110,10 @@ export class RecordingCompiler {
             (p: { id: string }) => p.id === e.participantId,
           ) ||
           (e.container !== undefined && e.container !== 'webm-stream') ||
+          (e.epoch !== undefined && !/^[a-f0-9-]{36}$/.test(e.epoch)) ||
           !['audio', 'video'].includes(e.kind) ||
           e.file !==
-            `${e.participantId}_${e.kind}_${String(e.sequence).padStart(8, '0')}.webm` ||
+            `${e.participantId}_${e.kind}${e.epoch ? '_' + e.epoch : ''}_${String(e.sequence).padStart(8, '0')}.webm` ||
           !/^[a-f0-9-]{36}$/.test(e.participantId) ||
           !Number.isSafeInteger(e.sequence) ||
           e.sequence < 0 ||
@@ -127,7 +130,8 @@ export class RecordingCompiler {
         const group = groups.get(key) || [];
         if (group.length && group[0].container !== e.container)
           throw new Error('Mixed recording container formats');
-        if (e.sequence !== group.length)
+        const epochKey = key + ':' + (e.epoch || 'legacy');
+        if (e.sequence !== (epochSequences.get(epochKey) || 0))
           throw new Error(
             'Missing or duplicate package; recover the take first',
           );
@@ -152,6 +156,7 @@ export class RecordingCompiler {
         }
         if (hash.digest('hex') !== e.sha256)
           throw new Error('Original package integrity verification failed');
+        epochSequences.set(epochKey, e.sequence + 1);
         group.push(e);
         groups.set(key, group);
       };
@@ -192,6 +197,17 @@ export class RecordingCompiler {
         files: [],
         gaps: [],
         notes: [
+          ...(Array.isArray(manifest.trackIssues)
+            ? manifest.trackIssues.map((issue: unknown) =>
+                String(issue).slice(0, 200),
+              )
+            : []),
+          ...(manifest.stopReason
+            ? [
+                'Recording stopped: ' +
+                  String(manifest.stopReason).slice(0, 200),
+              ]
+            : []),
           ...(['recording', 'error'].includes(manifest.state)
             ? [
                 'Incomplete take: uncommitted capture may be missing. ' +
@@ -212,7 +228,17 @@ export class RecordingCompiler {
         a[0].kind.localeCompare(b[0].kind),
       )) {
         if (this.cancelled) throw new Error('Compilation cancelled');
-        const first = entries[0];
+        const periodMap = new Map<string, Entry[]>();
+        for (const entry of entries) {
+          const key = entry.epoch || 'legacy';
+          const period = periodMap.get(key) || [];
+          period.push(entry);
+          periodMap.set(key, period);
+        }
+        const periods = [...periodMap.values()].sort(
+          (a, b) => a[0].startMs - b[0].startMs,
+        );
+        const first = periods[0][0];
         const person = manifest.participants.find(
           (p: { id: string }) => p.id === first.participantId,
         );
@@ -222,35 +248,17 @@ export class RecordingCompiler {
             .replace(/[^a-zA-Z0-9_-]/g, '_')
             .slice(0, 48) || 'Participant';
         const base = `${name}_${first.participantId.slice(0, 8)}_${first.kind}`;
-        const continuous = first.container === 'webm-stream';
+        const continuous =
+          first.container === 'webm-stream' && periods.length === 1;
         const list = join(
           directory,
           `compile-${randomUUID()}.${continuous ? 'webm' : 'ffconcat'}`,
         );
         lists.push(list);
-        let contents = 'ffconcat version 1.0\n';
-        entries.forEach((entry, i) => {
-          contents += `file '${entry.file}'\n`;
-          const next = entries[i + 1];
-          if (next && !continuous) {
-            const duration = (next.startMs - entry.startMs) / 1000;
-            if (duration <= 0) throw new Error('Invalid segment timeline');
-            contents += `duration ${duration.toFixed(6)}\n`;
-            if (next.startMs - entry.endMs > 20)
-              report.gaps.push({
-                participantId: entry.participantId,
-                kind: entry.kind,
-                startMs: entry.endMs,
-                endMs: next.startMs,
-              });
-          }
-        });
-        if (continuous) {
-          // A timeslice is a fragment of one WebM stream, not a standalone file.
-          // Stream bytes in sequence; never feed these fragments to the concat demuxer.
-          const assembled = await open(list, 'wx', 0o600);
+        const assemble = async (parts: Entry[], path: string) => {
+          const output = await open(path, 'wx', 0o600);
           try {
-            for (const entry of entries) {
+            for (const entry of parts) {
               if (this.cancelled) throw new Error('Compilation cancelled');
               const input = await open(
                 join(directory, entry.file),
@@ -261,20 +269,57 @@ export class RecordingCompiler {
                   autoClose: false,
                   highWaterMark: 65536,
                 })) {
-                  if (this.cancelled) throw new Error('Compilation cancelled');
                   const space = await statfs(root, { bigint: true });
                   if (space.bavail * space.bsize < 256n * 1024n * 1024n)
                     throw new Error('Disk reserve reached during assembly');
-                  await assembled.writeFile(chunk);
+                  await output.writeFile(chunk);
                 }
               } finally {
                 await input.close();
               }
             }
           } finally {
-            await assembled.close();
+            await output.close();
           }
-        } else await writeFile(list, contents, { flag: 'wx', mode: 0o600 });
+        };
+        if (continuous) await assemble(periods[0], list);
+        else {
+          const parts: { file: string; startMs: number; endMs: number }[] = [];
+          if (first.container === 'webm-stream') {
+            // Each device/capture period is one independent WebM stream. Assemble
+            // its fragments before concatenating periods; never splice EBML headers.
+            for (const period of periods) {
+              const filename = `compile-${randomUUID()}.webm`;
+              const path = join(directory, filename);
+              lists.push(path);
+              await assemble(period, path);
+              parts.push({
+                file: filename,
+                startMs: period[0].startMs,
+                endMs: period.at(-1)!.endMs,
+              });
+            }
+          } else parts.push(...entries);
+          let contents = 'ffconcat version 1.0\n';
+          parts.forEach((part, index) => {
+            contents += `file '${part.file}'\n`;
+            const next = parts[index + 1];
+            if (next) {
+              const duration = (next.startMs - part.startMs) / 1000;
+              if (duration <= 0)
+                throw new Error('Invalid capture period timeline');
+              contents += `duration ${duration.toFixed(6)}\n`;
+              if (next.startMs - part.endMs > 20)
+                report.gaps.push({
+                  participantId: first.participantId,
+                  kind: first.kind,
+                  startMs: part.endMs,
+                  endMs: next.startMs,
+                });
+            }
+          });
+          await writeFile(list, contents, { flag: 'wx', mode: 0o600 });
+        }
         const filename =
           base +
           (first.kind === 'audio'

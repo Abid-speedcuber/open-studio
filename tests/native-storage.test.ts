@@ -180,3 +180,21 @@ it('registers a late consenting source durably without replacing the current tak
   expect((await store.finish()).segments).toBe(2);
   expect((await store.recover())[0].validSegments).toBe(2);
 });
+
+it('records a stop cause and marks a disconnected take incomplete without deleting committed media', async () => {
+  const { store, session, segment } = await fixture();
+  const ack = await store.write(segment);
+  const result = await store.finish({
+    stopReason: 'Host disconnected',
+    interrupted: true,
+  });
+  expect(result.state).toBe('error');
+  expect(result.stopReason).toBe('Host disconnected');
+  const manifest = JSON.parse(
+    await readFile(join(session.directory, 'session.json'), 'utf8'),
+  );
+  expect(manifest.error).toBe('Host disconnected');
+  expect(await readFile(join(session.directory, ack.file))).toEqual(
+    Buffer.from([1, 2, 3, 4]),
+  );
+});

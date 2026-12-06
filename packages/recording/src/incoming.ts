@@ -7,6 +7,10 @@ export class IncomingRecorder {
   state: 'armed' | 'recording' | 'paused' | 'finalizing' | 'saved' | 'error' =
     'armed';
   saveFailed = false;
+  private changingCapture = false;
+  private startedAt = performance.now();
+  private pausedAt = 0;
+  private pausedMs = 0;
   private captures: SourceCapture[] = [];
   private failure?: Error;
   private final?: Promise<{ state: string; bytes: number; segments: number }>;
@@ -30,6 +34,10 @@ export class IncomingRecorder {
   start() {
     if (this.state !== 'armed') return;
     this.state = 'recording';
+    this.startedAt = performance.now();
+    this.createCaptures(0);
+  }
+  private createCaptures(offset: number) {
     this.status('Recording local tracks');
     this.captures = this.inputs.map(
       (input) =>
@@ -37,7 +45,7 @@ export class IncomingRecorder {
           this.sessionId,
           input.participantId,
           input.stream,
-          0,
+          offset,
           async (segment) => {
             this.totals = await this.bridge.writeSegment(segment);
             this.status(
@@ -52,27 +60,53 @@ export class IncomingRecorder {
           this.video,
         ),
     );
-    for (const capture of this.captures) capture.start();
+    for (const capture of this.captures) {
+      capture.start();
+      if (this.state === 'paused') capture.pause();
+    }
   }
   setVideoEnabled(enabled: boolean) {
     for (const capture of this.captures) capture.setVideoEnabled(enabled);
   }
   timeMs() {
-    return this.captures[0]?.timeMs() || 0;
+    return Math.max(
+      0,
+      (this.pausedAt || performance.now()) - this.startedAt - this.pausedMs,
+    );
   }
   async pause() {
     if (this.state !== 'recording') return;
     this.state = 'paused';
+    this.pausedAt = performance.now();
     for (const capture of this.captures) capture.pause();
     this.status('Paused');
     await this.bridge.recordEvent({ type: 'pause', timeMs: this.timeMs() });
   }
   async resume() {
     if (this.state !== 'paused') return;
+    this.pausedMs += performance.now() - this.pausedAt;
+    this.pausedAt = 0;
     this.state = 'recording';
     for (const capture of this.captures) capture.resume();
     this.status('Recording local tracks');
     await this.bridge.recordEvent({ type: 'resume', timeMs: this.timeMs() });
+  }
+  async beginCaptureChange() {
+    this.changingCapture = true;
+    await Promise.all(
+      this.captures.map((capture) =>
+        capture.stop().catch((error) => this.fail(error)),
+      ),
+    );
+  }
+  async endCaptureChange(inputs: InputTrack[]) {
+    if (!this.changingCapture) return;
+    this.changingCapture = false;
+    if (!['recording', 'paused', 'error'].includes(this.state) || this.final)
+      return;
+    this.inputs = inputs;
+    this.state = this.pausedAt ? 'paused' : 'recording';
+    this.createCaptures(this.timeMs());
   }
   marker(label: string) {
     return this.bridge.recordEvent({
@@ -88,11 +122,16 @@ export class IncomingRecorder {
     this.status('Recording error');
     this.onFailure(error);
   }
+  captureFailed(error: Error) {
+    this.fail(error);
+    for (const capture of this.captures) capture.abort(error);
+  }
   abort(error: Error) {
     this.fail(error);
     return this.stop();
   }
-  stop() {
+  stop(interruption?: string) {
+    if (interruption && !this.failure) this.failure = new Error(interruption);
     if (this.final) return this.final;
     this.saveFailed = false;
     if (!this.failure) this.state = 'finalizing';
@@ -113,9 +152,11 @@ export class IncomingRecorder {
       this.status(
         this.state === 'error'
           ? 'Recording incomplete; recover persisted segments'
-          : result.segments
-            ? 'Saved to the host folder'
-            : 'No media segments were captured',
+          : result.trackIssues?.length
+            ? 'Saved with track warnings'
+            : result.segments
+              ? 'Saved to the host folder'
+              : 'No media segments were captured',
       );
       return result;
     })().catch((error) => {

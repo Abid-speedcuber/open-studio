@@ -1816,3 +1816,22 @@ details[open] > summary {
     display: none;
   }
 }
+.tile-menu summary {
+  min-width: 40px;
+  min-height: 40px;
+  display: grid;
+  place-items: center;
+}
+@media (max-width: 760px) {
+  .tile-menu > div {
+    position: fixed;
+    z-index: 60;
+    left: 12px;
+    right: 12px;
+    bottom: calc(86px + env(safe-area-inset-bottom));
+    width: auto;
+    max-height: calc(100dvh - 160px);
+    overflow: auto;
+    padding: 12px 16px;
+  }
+}
