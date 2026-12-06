@@ -11,6 +11,11 @@ Unicode true
 !ifndef OUTPUT
   !error "OUTPUT is required"
 !endif
+; marjuk06 start
+!ifdef SIGN_UNINSTALL_CMD
+  !uninstfinalize '${SIGN_UNINSTALL_CMD}'
+!endif
+; marjuk06end
 Var InstallDescription
 Var ExistingVersion
 Name "Open Studio ${VERSION}"

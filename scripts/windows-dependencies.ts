@@ -17,6 +17,10 @@ for (const name of [
   'mfreadwrite.dll',
   'wevtapi.dll',
   'tbs.dll',
+  // marjuk06 start
+  'd2d1.dll',
+  'avicap32.dll',
+  // marjuk06end
 ])
   system.add(name);
 export function peImports(data: Buffer) {

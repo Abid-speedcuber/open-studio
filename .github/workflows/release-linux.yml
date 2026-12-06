@@ -1,0 +1,91 @@
+name: Release Linux App
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      STUDIO_BUILD_ARCH: x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config python3 tar xz-utils ffmpeg
+
+      - name: Cache pinned media tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/tools/ffmpeg/linux-x64
+            build/tools/openh264/linux-x64
+            build/tool-downloads
+          key: ubuntu-24.04-x64-media-${{ hashFiles('scripts/prepare-ffmpeg.mjs', 'scripts/prepare-openh264.mjs') }}
+
+      - name: Install dependencies and verify
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint
+          npm test
+
+      - name: Build Linux portable app
+        run: ./build.sh --linux
+
+      - name: Archive portable app and generate checksum
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          name="open-studio-${version}-linux-x64"
+          tar -C release -czf "release/${name}.tar.gz" "$name"
+          cd release
+          sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256"
+
+      - name: Upload Linux app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-linux-x64
+          path: |
+            release/open-studio-*-linux-x64.tar.gz
+            release/open-studio-*-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux app artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: open-studio-linux-x64
+          path: release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/open-studio-*-linux-x64.tar.gz
+            release/open-studio-*-linux-x64.tar.gz.sha256
+          fail_on_unmatched_files: true
