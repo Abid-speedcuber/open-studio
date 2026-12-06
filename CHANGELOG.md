@@ -2,7 +2,9 @@
 
 <!-- marjuk06 start -->
 
-## 0.9.0 (Windows Build & Test Fixes - marjuk06)
+## 0.9.1
+
+- Added Linux GitHub builds with portable archives, SHA-256 checksums, media-tool caching and tagged-release uploads.
 
 - Added `build.ps1` so Windows users can build, audit, package, and generate the NSIS installer directly from PowerShell.
 - Updated `scripts/package-windows-installer.mjs` to auto-detect `makensis.exe` from standard and user-local Windows NSIS installation paths when `STUDIO_NSIS` is unset.

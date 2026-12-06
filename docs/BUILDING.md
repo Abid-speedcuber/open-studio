@@ -29,7 +29,15 @@ Copy whole portable directories. Recognized previous outputs are archived when r
 
 Packages include Electron, required runtime dependencies, and a minimal LGPL FFmpeg CLI with statically built OpenH264, exact source archives, notices, and build records. Windows packaging audits PE imports for missing non-system DLLs. Linux still depends on compatible distribution system libraries. Preserve all vendor licenses and sources when redistributing. ngrok is downloaded privately in-app and is not bundled.
 
-The Windows installer updates in place under the same user account without deleting profile data or external recordings. Builds are unsigned. Building an EXE and checking DLL imports does not establish real-device or installer compatibility.
+The Windows installer updates in place under the same user account without deleting profile data or external recordings. Builds are unsigned unless signing is configured; see [Windows signing](WINDOWS_SIGNING.md). Building an EXE and checking DLL imports does not establish real-device or installer compatibility.
+
+## GitHub builds
+
+`Release Windows Installer` and `Release Linux App` run on pushes to `main`, `v*` tags, or manually from the repository’s **Actions** tab. Once these workflows are merged into the default branch, use **Run workflow** to build a selected branch without creating a release.
+
+Download the installer or Linux archive from the completed run’s **Artifacts** section. Linux builds produce `open-studio-<version>-linux-x64.tar.gz` and a SHA-256 sidecar. Extract the archive and run `open-studio` inside the extracted directory; the archive preserves executable permissions and includes FFmpeg and vendor sources/licenses.
+
+Version-tag runs also attach the downloads to the corresponding GitHub Release. Ordinary pushes and manual runs produce workflow artifacts. Linux builds use Ubuntu 24.04; older distributions still need compatible system libraries. The Linux workflow caches pinned media tools, verifies dependencies, runs checks, and calls the same `./build.sh --linux` used locally.
 
 ## Useful commands
 
