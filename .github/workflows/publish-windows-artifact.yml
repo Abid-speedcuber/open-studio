@@ -1,0 +1,47 @@
+name: Publish Existing Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      windows_run_id:
+        description: Successful Release Windows Installer run ID
+        required: true
+      tag:
+        description: Existing release tag
+        required: true
+        default: v0.9.1
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WINDOWS_RUN: ${{ inputs.windows_run_id }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Verify source build and existing release
+        run: |
+          gh run view "$WINDOWS_RUN" --json conclusion,workflowName > run.json
+          jq -e '.conclusion == "success" and .workflowName == "Release Windows Installer"' run.json
+          gh release view "$RELEASE_TAG" --json tagName
+
+      - name: Download existing Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: open-studio-windows-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.windows_run_id }}
+          path: release
+
+      - name: Verify checksum and attach installer
+        working-directory: release
+        run: |
+          version="${RELEASE_TAG#v}"
+          file="Open-Studio-${version}-Setup-x64.exe"
+          sha256sum -c "${file}.sha256"
+          gh release upload "$RELEASE_TAG" "$file" "${file}.sha256"

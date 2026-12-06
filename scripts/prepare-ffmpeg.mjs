@@ -92,7 +92,7 @@ function checked(program, args, cwd, env = process.env) {
   });
   if (result.error || result.status !== 0)
     throw new Error(
-      `${program} failed: ${result.error?.message || result.stderr?.slice(-2500)}`,
+      `${program} failed: ${result.error?.message || result.stderr?.slice(-2500) || result.stdout?.slice(-2500)}`,
     );
   return result.stdout;
 }
@@ -172,20 +172,18 @@ const args = [
     : []),
 ];
 console.log(`Configuring minimal LGPL FFmpeg for ${platform}/${arch}`);
+const pkgConfigDirectory =
+  process.platform === 'win32'
+    ? checked('cygpath', ['-u', join(codec.prefix, 'lib', 'pkgconfig')]).trim()
+    : join(codec.prefix, 'lib', 'pkgconfig');
 checked(
   'bash',
   [relative(work, join(source, 'configure')).replaceAll('\\', '/'), ...args],
   work,
   {
     ...process.env,
-    PKG_CONFIG_PATH: join(codec.prefix, 'lib', 'pkgconfig').replaceAll(
-      '\\',
-      '/',
-    ),
-    PKG_CONFIG_LIBDIR: join(codec.prefix, 'lib', 'pkgconfig').replaceAll(
-      '\\',
-      '/',
-    ),
+    PKG_CONFIG_PATH: pkgConfigDirectory,
+    PKG_CONFIG_LIBDIR: pkgConfigDirectory,
   },
 );
 const configuration = await readFile(join(work, 'config.h'), 'utf8');
