@@ -140,8 +140,25 @@ describe('native persistence boundary', () => {
     const ack = await store.write(segment);
     await store.finish();
     await rm(join(root, session.id, ack.file));
-    await symlink('/etc/passwd', join(root, session.id, ack.file));
-    expect((await store.recover())[0].validSegments).toBe(0);
+    // marjuk06 start
+    let symlinkCreated = false;
+    try {
+      const target = process.platform === 'win32' ? root : '/etc/passwd';
+      const type = process.platform === 'win32' ? 'junction' : 'file';
+      await symlink(target, join(root, session.id, ack.file), type);
+      symlinkCreated = true;
+    } catch (error) {
+      if (
+        process.platform !== 'win32' ||
+        (error as NodeJS.ErrnoException).code !== 'EPERM'
+      ) {
+        throw error;
+      }
+    }
+    if (symlinkCreated) {
+      expect((await store.recover())[0].validSegments).toBe(0);
+    }
+    // marjuk06end
     await writeFile(
       join(root, session.id, 'segments.jsonl'),
       JSON.stringify({

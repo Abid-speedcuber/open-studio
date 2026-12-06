@@ -2,6 +2,12 @@ import { readFile, writeFile, readdir, stat, mkdir } from 'node:fs/promises';
 import { resolve, join, relative } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+// marjuk06 start
+import {
+  getNsisUninstFinalizeCommand,
+  signWindowsBinary,
+} from './windows-signing.mjs';
+// marjuk06end
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 const arch = process.env.STUDIO_BUILD_ARCH || 'x64';
 if (arch !== 'x64')
@@ -62,8 +68,49 @@ await writeFile(
     )
     .join('\n') + '\n',
 );
-let compiler = process.env.STUDIO_NSIS || 'makensis',
+// marjuk06 start
+async function resolveNsisCompiler() {
+  if (process.env.STUDIO_NSIS) {
+    return process.env.STUDIO_NSIS;
+  }
+
+  if (process.platform === 'win32') {
+    const candidates = [
+      'C:\\Program Files (x86)\\NSIS\\makensis.exe',
+      'C:\\Program Files\\NSIS\\makensis.exe',
+    ];
+
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      const localNsisDir = join(localAppData, 'Programs', 'NSIS');
+      candidates.unshift(join(localNsisDir, 'makensis.exe'));
+      try {
+        for (const entry of await readdir(localNsisDir, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            candidates.unshift(join(localNsisDir, entry.name, 'makensis.exe'));
+          }
+        }
+      } catch {
+        // Local NSIS folder is optional.
+      }
+    }
+
+    for (const candidate of candidates) {
+      try {
+        await stat(candidate);
+        return candidate;
+      } catch {
+        // Check next candidate.
+      }
+    }
+  }
+
+  return 'makensis';
+}
+
+let compiler = await resolveNsisCompiler(),
   paths = [app, source, output, include];
+// marjuk06end
 if (process.platform !== 'win32') {
   const located = spawnSync('which', [compiler], {
     encoding: 'utf8',
@@ -88,17 +135,24 @@ if (process.platform !== 'win32') {
   }
 }
 console.log('Building Windows setup wizard (complete app and FFmpeg included)');
+// marjuk06 start
+const uninstSignCommand = await getNsisUninstFinalizeCommand();
+const nsisArgs = [
+  '-V2',
+  `-DAPP_DIR=${paths[0]}`,
+  `-DVERSION=${pkg.version}`,
+  `-DOUTPUT=${paths[2]}`,
+  `-DUNINSTALL_LIST=${paths[3]}`,
+  ...(uninstSignCommand ? [`-DSIGN_UNINSTALL_CMD=${uninstSignCommand}`] : []),
+  paths[1],
+];
+// marjuk06end
 await new Promise((resolve, reject) => {
   const child = spawn(
     compiler,
-    [
-      '-V2',
-      `-DAPP_DIR=${paths[0]}`,
-      `-DVERSION=${pkg.version}`,
-      `-DOUTPUT=${paths[2]}`,
-      `-DUNINSTALL_LIST=${paths[3]}`,
-      paths[1],
-    ],
+    // marjuk06 start
+    nsisArgs,
+    // marjuk06end
     {
       stdio: 'inherit',
       shell: false,
@@ -122,6 +176,11 @@ await new Promise((resolve, reject) => {
 const info = await stat(output);
 if (info.size < 1024 * 1024)
   throw new Error('Installer output is unexpectedly small');
+// marjuk06 start
+if (await signWindowsBinary(output)) {
+  console.log(`Signed Windows installer: ${output}`);
+}
+// marjuk06end
 const digest = createHash('sha256')
   .update(await readFile(output))
   .digest('hex');

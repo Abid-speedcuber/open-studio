@@ -16,6 +16,12 @@ import { createHash } from 'node:crypto';
 import { downloadArtifact } from '@electron/get';
 import { product } from '../packages/platform/src/product.ts';
 import { auditWindowsDependencies } from './windows-dependencies.ts';
+// marjuk06 start
+import {
+  isWindowsSigningConfigured,
+  signWindowsBinary,
+} from './windows-signing.mjs';
+// marjuk06end
 const flag =
   process.argv[2] || (process.platform === 'win32' ? '--windows' : '--linux');
 if (!['--windows', '--linux'].includes(flag))
@@ -151,6 +157,13 @@ const marker = {
   electron: electron.version,
 };
 if (platform === 'win32') {
+  // marjuk06 start
+  if (isWindowsSigningConfigured()) {
+    console.log('Signing Windows application binaries...');
+    await signWindowsBinary(join(vendor, 'ffmpeg.exe'));
+    await signWindowsBinary(join(stage, executable));
+  }
+  // marjuk06end
   const audit = await auditWindowsDependencies(stage);
   await writeFile(
     join(stage, 'windows-dependencies.json'),

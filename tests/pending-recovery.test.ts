@@ -8,6 +8,26 @@ import { promisify } from 'node:util';
 import { RecordingStore } from '../native/storage/store';
 import { encodePackage } from '../packages/recording/src/upload';
 const exec = promisify(execFile);
+
+// marjuk06 start
+async function findPythonCommand(): Promise<string> {
+  const candidates =
+    process.platform === 'win32'
+      ? ['python', 'py', 'python3']
+      : ['python3', 'python'];
+
+  for (const candidate of candidates) {
+    try {
+      await exec(candidate, ['--version']);
+      return candidate;
+    } catch {
+      // Try the next Python executable on PATH.
+    }
+  }
+
+  throw new Error('Python 3 executable not found on PATH');
+}
+// marjuk06end
 it('recovers pending guest fragments without replacing originals and refuses conflicting retries', async () => {
   const root = await mkdtemp(join(tmpdir(), 'studio-pending-'));
   try {
@@ -53,12 +73,15 @@ it('recovers pending guest fragments without replacing originals and refuses con
       '--recordings',
       root,
     ];
-    expect((await exec('python3', args)).stdout).toContain(
+    // marjuk06 start
+    const python = await findPythonCommand();
+    expect((await exec(python, args)).stdout).toContain(
       'Recovered 1 packages',
     );
-    expect((await exec('python3', args)).stdout).toContain(
+    expect((await exec(python, args)).stdout).toContain(
       'Recovered 0 packages',
     );
+    // marjuk06end
     expect(await readFile(join(take.directory, ack.file))).toEqual(
       Buffer.from([1, 2]),
     );
@@ -68,7 +91,9 @@ it('recovers pending guest fragments without replacing originals and refuses con
       state: 'error',
     });
     await saveBundle([9, 9]);
-    await expect(exec('python3', args)).rejects.toThrow('refusing replacement');
+    // marjuk06 start
+    await expect(exec(python, args)).rejects.toThrow('refusing replacement');
+    // marjuk06end
   } finally {
     await rm(root, { recursive: true, force: true });
   }

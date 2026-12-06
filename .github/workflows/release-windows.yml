@@ -1,0 +1,94 @@
+# marjuk06 start
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup MSYS2 MinGW-w64 toolchain for FFmpeg
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            pkg-config
+
+      - name: Ensure NSIS is available
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+          makensis /VERSION
+
+      - name: Install dependencies and verify
+        run: |
+          npm.cmd ci
+          npm.cmd run typecheck
+          npm.cmd run lint
+          npm.cmd test
+
+      - name: Build Windows portable app and NSIS installer
+        env:
+          STUDIO_CERT_FILE: ${{ secrets.WINDOWS_CERT_FILE }}
+          STUDIO_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          STUDIO_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+          STUDIO_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $msysShell = 'C:\msys64\usr\bin;C:\msys64\mingw64\bin'
+          $env:PATH = "$msysShell;$env:PATH"
+          .\build.ps1 -Arch x64
+
+      - name: Upload Windows installer artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-windows-x64
+          path: |
+            release/Open-Studio-*-Setup-x64.exe
+            release/Open-Studio-*-Setup-x64.exe.sha256
+
+      - name: Submit unsigned installer to SignPath (optional open-source signing)
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/Open-Studio-*-Setup-x64.exe
+            release/Open-Studio-*-Setup-x64.exe.sha256
+          generate_release_notes: true
+# marjuk06end
