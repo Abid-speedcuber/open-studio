@@ -81,6 +81,17 @@ jobs:
             release/Open-Studio-*-Setup-x64.exe
             release/Open-Studio-*-Setup-x64.exe.sha256
 
+      - name: Upload media build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-media-build-logs
+          path: |
+            build/tools/**/build.log
+            build/tools/**/.work/ffbuild/config.log
+          include-hidden-files: true
+          if-no-files-found: ignore
+
       - name: Submit unsigned installer to SignPath (optional open-source signing)
         if: vars.SIGNPATH_ENABLED == 'true'
         uses: signpath/github-action-submit-signing-request@v1
