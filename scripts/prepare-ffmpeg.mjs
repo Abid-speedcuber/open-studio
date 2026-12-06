@@ -100,14 +100,19 @@ const source = join(root, 'source', `ffmpeg-${version}`);
 try {
   await access(join(source, 'configure'));
 } catch {
-  const listing = checked('tar', ['-tf', archive]);
+  const tarArchive = relative(process.cwd(), archive).replaceAll('\\', '/');
+  const tarDestination = relative(
+    process.cwd(),
+    join(root, 'source'),
+  ).replaceAll('\\', '/');
+  const listing = checked('tar', ['-tf', tarArchive]);
   if (
     listing
       .split('\n')
       .some((p) => p.startsWith('/') || p.split('/').includes('..'))
   )
     throw new Error('Unsafe source archive');
-  checked('tar', ['-xf', archive, '-C', join(root, 'source')]);
+  checked('tar', ['-xf', tarArchive, '-C', tarDestination]);
 }
 const cross = platform !== process.platform || arch !== process.arch;
 const prefix = cross
@@ -173,8 +178,14 @@ checked(
   work,
   {
     ...process.env,
-    PKG_CONFIG_PATH: join(codec.prefix, 'lib', 'pkgconfig'),
-    PKG_CONFIG_LIBDIR: join(codec.prefix, 'lib', 'pkgconfig'),
+    PKG_CONFIG_PATH: join(codec.prefix, 'lib', 'pkgconfig').replaceAll(
+      '\\',
+      '/',
+    ),
+    PKG_CONFIG_LIBDIR: join(codec.prefix, 'lib', 'pkgconfig').replaceAll(
+      '\\',
+      '/',
+    ),
   },
 );
 const configuration = await readFile(join(work, 'config.h'), 'utf8');

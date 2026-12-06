@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, open, access } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { resolve, join } from 'node:path';
+import { resolve, join, relative } from 'node:path';
 import { availableParallelism } from 'node:os';
 const version = '2.7.0';
 const sha256 =
@@ -65,20 +65,29 @@ export async function prepareOpenH264(platform, arch, crossPrefix) {
   try {
     await access(join(source, 'Makefile'));
   } catch {
-    const listing = checked('tar', ['-tzf', archive]);
+    const tarArchive = relative(process.cwd(), archive).replaceAll('\\', '/');
+    const tarDestination = relative(
+      process.cwd(),
+      join(root, 'source'),
+    ).replaceAll('\\', '/');
+    const listing = checked('tar', ['-tzf', tarArchive]);
     if (
       listing
         .split('\n')
         .some((p) => p.startsWith('/') || p.split('/').includes('..'))
     )
       throw new Error('Unsafe OpenH264 archive');
-    checked('tar', ['-xzf', archive, '-C', join(root, 'source')]);
+    checked('tar', ['-xzf', tarArchive, '-C', tarDestination]);
   }
   await mkdir(work, { recursive: true });
   const library = join(prefix, 'lib', 'libopenh264.a');
+  const buildPrefix =
+    process.platform === 'win32'
+      ? checked('cygpath', ['-u', prefix]).trim()
+      : prefix;
   const args = [
     '-f',
-    join(source, 'Makefile'),
+    relative(work, join(source, 'Makefile')).replaceAll('\\', '/'),
     `OS=${platform === 'win32' ? 'mingw_nt' : 'linux'}`,
     `ARCH=${arch === 'x64' ? 'x86_64' : 'arm64'}`,
     'USE_ASM=No',
@@ -86,7 +95,7 @@ export async function prepareOpenH264(platform, arch, crossPrefix) {
     `CC=${crossPrefix}gcc`,
     `CXX=${crossPrefix}g++`,
     `AR=${crossPrefix}ar`,
-    `PREFIX=${prefix}`,
+    `PREFIX=${buildPrefix}`,
     '-j',
     String(Math.min(2, availableParallelism())),
     'install-static',
