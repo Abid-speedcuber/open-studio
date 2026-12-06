@@ -40,10 +40,19 @@ jobs:
 
       - name: Ensure NSIS is available
         run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+          $compiler = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $compiler) {
             choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+            $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+            if (-not (Test-Path $compiler)) {
+              $compiler = Join-Path $env:ProgramFiles 'NSIS\makensis.exe'
+            }
           }
-          makensis /VERSION
+          if (-not (Test-Path $compiler)) { throw 'NSIS compiler was not found after installation' }
+          & $compiler /VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS compiler check failed' }
+          "STUDIO_NSIS=$compiler" >> $env:GITHUB_ENV
 
       - name: Install dependencies and verify
         run: |
