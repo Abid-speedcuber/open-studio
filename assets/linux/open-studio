@@ -1,0 +1,3 @@
+#!/bin/sh
+export CHROME_DESKTOP=open-studio.desktop
+exec /opt/open-studio/open-studio "$@"

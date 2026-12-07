@@ -27,6 +27,7 @@
     "test:desktop": "playwright test --config playwright.desktop.config.ts",
     "setup:desktop": "node scripts/setup-electron.mjs",
     "package:desktop": "node scripts/package-desktop.mjs",
+    "package:linux": "node scripts/package-linux.mjs",
     "setup:tools": "node scripts/prepare-ffmpeg.mjs",
     "package:windows-installer": "node scripts/package-windows-installer.mjs"
   },

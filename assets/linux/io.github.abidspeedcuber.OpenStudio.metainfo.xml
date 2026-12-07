@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.abidspeedcuber.OpenStudio</id>
+  <name>Open Studio</name>
+  <summary>Self-hosted podcast recording and live production</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Host a podcast on your computer, invite browser guests, and save separate audio and video tracks locally. Includes optional OBS output and bundled FFmpeg for recording exports.</p>
+  </description>
+  <launchable type="desktop-id">open-studio.desktop</launchable>
+  <url type="homepage">https://github.com/Abid-speedcuber/open-studio</url>
+  <url type="bugtracker">https://github.com/Abid-speedcuber/open-studio/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>
