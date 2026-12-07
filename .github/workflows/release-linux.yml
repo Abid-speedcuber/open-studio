@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
       STUDIO_BUILD_ARCH: x64
@@ -30,7 +30,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config python3 tar xz-utils ffmpeg
+          sudo apt-get install -y build-essential pkg-config python3 tar xz-utils ffmpeg binutils librsvg2-bin desktop-file-utils squashfs-tools zstd libgtk-3-0 libnss3 libasound2 libgbm1 libatk-bridge2.0-0 libxss1
 
       - name: Cache pinned media tools
         uses: actions/cache@v4
@@ -39,7 +39,13 @@ jobs:
             build/tools/ffmpeg/linux-x64
             build/tools/openh264/linux-x64
             build/tool-downloads
-          key: ubuntu-24.04-x64-media-${{ hashFiles('scripts/prepare-ffmpeg.mjs', 'scripts/prepare-openh264.mjs') }}
+          key: ubuntu-22.04-x64-media-${{ hashFiles('scripts/prepare-ffmpeg.mjs', 'scripts/prepare-openh264.mjs') }}
+
+      - name: Cache pinned distribution packaging tools
+        uses: actions/cache@v4
+        with:
+          path: build/linux-packaging-tools
+          key: linux-x64-packaging-${{ hashFiles('scripts/linux-packaging-tools.mjs') }}
 
       - name: Install dependencies and verify
         run: |
@@ -48,8 +54,23 @@ jobs:
           npm run lint
           npm test
 
-      - name: Build Linux portable app
+      - name: Build Linux app and distribution packages
         run: ./build.sh --linux
+
+      - name: Check AppImage launch and embedded icon without FUSE
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          image="$PWD/release/Open-Studio-${version}-x86_64.AppImage"
+          APPIMAGE_EXTRACT_AND_RUN=1 ELECTRON_RUN_AS_NODE=1 "$image" --version
+          mkdir -p build/appimage-check
+          cd build/appimage-check
+          "$image" --appimage-extract > /dev/null
+          test "$(readlink squashfs-root/.DirIcon)" = open-studio.png
+          cmp ../../assets/linux/open-studio.svg squashfs-root/open-studio.svg
+          test -s squashfs-root/open-studio.png
+          cmp squashfs-root/open-studio.png squashfs-root/usr/lib/open-studio/resources/app/assets/open-studio.png
+          grep -qx 'Icon=open-studio' squashfs-root/open-studio.desktop
+          rm -rf squashfs-root
 
       - name: Archive portable app and generate checksum
         run: |
@@ -62,16 +83,91 @@ jobs:
       - name: Upload Linux app artifact
         uses: actions/upload-artifact@v4
         with:
-          name: open-studio-linux-x64
+          name: open-studio-linux-x64-portable
           path: |
             release/open-studio-*-linux-x64.tar.gz
             release/open-studio-*-linux-x64.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
 
+      - name: Upload Debian and Ubuntu package
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-linux-x64-deb
+          path: release/*.deb*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Fedora RPM package
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-linux-x64-rpm
+          path: release/*.rpm*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Arch Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-linux-x64-arch
+          path: release/*.pkg.tar.zst*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-studio-linux-x64-appimage
+          path: release/*.AppImage*
+          if-no-files-found: error
+          compression-level: 0
+
+  install-linux:
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:22.04
+            format: deb
+          - image: ubuntu:24.04
+            format: deb
+          - image: debian:bookworm-slim
+            format: deb
+          - image: fedora:latest
+            format: rpm
+          - image: archlinux:base
+            format: arch
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: open-studio-linux-x64-${{ matrix.format }}
+          path: release
+      - name: Install dependencies and check packaged runtime
+        env:
+          PACKAGE_FORMAT: ${{ matrix.format }}
+          DISTRO_IMAGE: ${{ matrix.image }}
+        run: |
+          cd release
+          sha256sum -c *.sha256
+          docker run --rm -e PACKAGE_FORMAT -v "$PWD:/packages:ro" "$DISTRO_IMAGE" /bin/sh -euxc '
+            case "$PACKAGE_FORMAT" in
+              deb) apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y /packages/*.deb ;;
+              rpm) dnf install -y /packages/*.rpm ;;
+              arch) pacman -Syu --noconfirm; pacman -U --noconfirm /packages/*.pkg.tar.zst ;;
+            esac
+            test "$(stat -c %u:%a /opt/open-studio/chrome-sandbox)" = 0:4755
+            test -s /usr/share/icons/hicolor/512x512/apps/open-studio.png
+            test -s /usr/share/applications/open-studio.desktop
+            ELECTRON_RUN_AS_NODE=1 /usr/bin/open-studio --version
+            /opt/open-studio/resources/app/vendor/ffmpeg/ffmpeg -version
+          '
+
   publish-linux:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-linux
+    needs: [build-linux, install-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -79,7 +175,8 @@ jobs:
       - name: Download Linux app artifact
         uses: actions/download-artifact@v4
         with:
-          name: open-studio-linux-x64
+          pattern: open-studio-linux-x64-*
+          merge-multiple: true
           path: release
 
       - name: Publish GitHub Release
@@ -88,4 +185,8 @@ jobs:
           files: |
             release/open-studio-*-linux-x64.tar.gz
             release/open-studio-*-linux-x64.tar.gz.sha256
+            release/*.deb*
+            release/*.rpm*
+            release/*.pkg.tar.zst*
+            release/*.AppImage*
           fail_on_unmatched_files: true

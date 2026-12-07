@@ -244,7 +244,15 @@ app.whenReady().then(async () => {
         'clipboard-sanitized-write',
       ].includes(permission),
   );
+  const linuxIcon = join(app.getAppPath(), 'assets', 'open-studio.png');
+  const hasLinuxIcon =
+    process.platform === 'linux' &&
+    (await access(linuxIcon).then(
+      () => true,
+      () => false,
+    ));
   window = new BrowserWindow({
+    icon: hasLinuxIcon ? linuxIcon : undefined,
     autoHideMenuBar: true,
     width: 1440,
     height: 1000,

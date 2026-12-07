@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Open Studio
+Comment=Self-hosted podcast recording and live production
+Exec=open-studio %U
+Icon=open-studio
+Terminal=false
+Categories=AudioVideo;Audio;Video;
+StartupNotify=true
+StartupWMClass=open-studio

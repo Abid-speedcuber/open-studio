@@ -25,7 +25,7 @@ No subscriptions, watermarks, mandatory cloud recording, or maintainer-operated 
 Build from source using the commands below. Build outputs are written to `release/` and are not committed to this repository:
 
 - **Windows:** run `Open-Studio-<version>-Setup-x64.exe`. To update, close the app and run the newer installer under the same Windows account. Settings and recordings are preserved.
-- **Linux:** launch `open-studio` inside the portable directory. Keep its runtime libraries and license files together.
+- **Linux:** builds provide `.deb` (Ubuntu/Debian), `.rpm` (Fedora), `.pkg.tar.zst` (Arch), AppImage, and the portable archive. See [installation and compatibility](docs/BUILDING.md#distributable-builds). Native packages add the Open Studio launcher; AppImage includes the same icon. The baseline is Ubuntu 22.04 / Debian 12 or compatible newer libraries.
 
 1. Choose a recording folder with enough free space.
 2. For remote guests, open **Settings → Integrations**, set up ngrok, and enter your own account authtoken. Select **Automatic ngrok tunnel** under **Connection**. You can use your own HTTPS proxy instead.
