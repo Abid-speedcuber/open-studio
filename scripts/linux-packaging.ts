@@ -8,7 +8,7 @@ export const linuxArchitectures = {
 export const linuxDependencies = {
   deb: [
     'libc6 (>= 2.35)',
-    'libasound2',
+    'libasound2t64 | libasound2 (>= 1.0.17)',
     'libatk-bridge2.0-0',
     'libatk1.0-0',
     'libatspi2.0-0',
@@ -159,7 +159,7 @@ export function packageConfiguration(
         { depends },
       ]),
     ),
-    deb: { compression: 'xz' },
+    deb: { compression: 'zstd' },
     rpm: { compression: 'gzip' },
     archlinux: { packager: 'Open Studio contributors' },
   };
