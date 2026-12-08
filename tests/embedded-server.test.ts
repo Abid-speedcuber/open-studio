@@ -353,15 +353,9 @@ it('binds media to consenting participants, acknowledges persistence and dedupli
   await wait(() =>
     guest.messages.some((m) => m.type === 'roster' && m.recording?.active),
   );
-  const socket = new WebSocket(
-    `${origin.replace('http:', 'ws:')}/rooms/${room.id}/media`,
-    { origin },
-  );
-  const messages: { type: string }[] = [];
-  socket.on('message', (data) => messages.push(JSON.parse(String(data))));
-  await once(socket, 'open');
-  socket.send(JSON.stringify({ token: welcome.mediaToken }));
-  await wait(() => messages.some((m) => m.type === 'ready'));
+  const transfer = (request: Parameters<typeof server.recordingTransfer>[2]) =>
+    server.recordingTransfer(welcome.self, welcome.mediaToken!, request);
+  expect(await transfer({ type: 'auth' })).toMatchObject({ type: 'ready' });
   const packet = encodePackage({
     sessionId: takeId,
     participantId: randomUUID(),
@@ -373,36 +367,36 @@ it('binds media to consenting participants, acknowledges persistence and dedupli
     container: 'webm-stream',
     bytes: new Uint8Array([1, 2, 3]).buffer,
   });
-  socket.send(JSON.stringify({ type: 'package', bytes: packet.length }));
-  await wait(() => messages.some((m) => m.type === 'package-ready'));
-  socket.send(packet.subarray(0, 100));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(writeSegment).not.toHaveBeenCalled();
-  socket.send(packet.subarray(100));
+  let acknowledged = false;
+  const first = transfer({ type: 'package', bytes: packet.buffer }).then(
+    (ack) => {
+      acknowledged = true;
+      return ack;
+    },
+  );
   await wait(() => writeSegment.mock.calls.length === 1);
-  expect(messages.some((m) => m.type === 'ack')).toBe(false);
+  // A replacement channel may retry before the original write finishes.
+  const retry = transfer({ type: 'package', bytes: packet.buffer });
+  expect(acknowledged).toBe(false);
   release();
-  await wait(() => messages.some((m) => m.type === 'ack'));
+  expect(await first).toMatchObject({ type: 'ack', sequence: 0 });
+  expect(await retry).toEqual(await first);
+  expect(writeSegment).toHaveBeenCalledOnce();
   expect(
     (writeSegment.mock.calls as unknown as [{ participantId: string }][])[0][0]
       .participantId,
   ).toBe(welcome.self);
-  socket.send(packet);
-  await wait(() => messages.filter((m) => m.type === 'ack').length === 2);
-  expect(writeSegment).toHaveBeenCalledOnce();
+  await expect(
+    server.recordingTransfer(welcome.self, room.guestToken, { type: 'auth' }),
+  ).rejects.toThrow('capability');
+  await expect(
+    server.recordingTransfer(randomUUID(), welcome.mediaToken!, {
+      type: 'auth',
+    }),
+  ).rejects.toThrow('capability');
   server.stopRecording();
-  socket.send(JSON.stringify({ type: 'done', takeId }));
-  await wait(() => messages.some((m) => m.type === 'done'));
+  expect(await transfer({ type: 'done', takeId })).toEqual({ type: 'done' });
   await server.drainUploads();
-  socket.close();
-  const invalid = new WebSocket(
-    `${origin.replace('http:', 'ws:')}/rooms/${room.id}/media`,
-    { origin },
-  );
-  await once(invalid, 'open');
-  const closed = once(invalid, 'close');
-  invalid.send(JSON.stringify({ token: room.guestToken }));
-  await closed;
 });
 
 it('resumes the same admitted identity and consent while locked, but rejects an expired resume capability', async () => {
@@ -529,78 +523,61 @@ it('auto-admits ordinary guests, gates active-take arrivals and rate-limits targ
   });
 });
 
-it('routes bounded live media only between admitted authenticated participants and revokes access on removal', async () => {
+it('rejects all legacy bulk-media WebSockets, even with a valid room and origin', async () => {
+  const { room, origin } = await fixture();
+  for (const route of ['media', 'live']) {
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const ws = new WebSocket(
+        `${origin.replace('http:', 'ws:')}/rooms/${room.id}/${route}`,
+        { origin },
+      );
+      ws.on('error', reject);
+      ws.on('unexpected-response', (_req, response) => {
+        response.resume();
+        resolve(response.statusCode);
+        ws.close();
+      });
+    });
+    expect(status).toBe(403);
+  }
+});
+
+it('routes recording negotiation only between the host and admitted guests', async () => {
   const { room, origin } = await fixture(60000, [], { autoAdmit: true });
   const host = await client(origin, room.id, room.hostToken, 'Host', true);
   const guest = await client(origin, room.id, room.guestToken);
   const third = await client(origin, room.id, room.guestToken, 'Third');
-  function welcome(c: typeof host) {
-    const message = c.messages.find((m) => m.type === 'welcome');
-    if (message?.type !== 'welcome' || !message.mediaToken)
-      throw new Error('No welcome');
-    return message;
-  }
-  async function live(c: typeof host, native = false) {
-    const ws = new WebSocket(
-      `${origin.replace('http:', 'ws:')}/rooms/${room.id}/live`,
-      { origin: native ? 'studio://app' : origin },
-    );
-    const controls: { type: string; peer?: string }[] = [],
-      packets: Buffer[] = [];
-    ws.on('message', (raw, binary) =>
-      binary
-        ? packets.push(Buffer.from(raw as Buffer))
-        : controls.push(JSON.parse(raw.toString())),
-    );
-    await once(ws, 'open');
-    ws.send(JSON.stringify({ type: 'auth', token: welcome(c).mediaToken }));
-    await wait(() => controls.some((m) => m.type === 'ready'));
-    return { ws, controls, packets };
-  }
-  const a = await live(host, true),
-    b = await live(guest),
-    c = await live(third);
-  b.ws.send(JSON.stringify({ type: 'relay', peer: welcome(host).self }));
-  await wait(() => a.controls.some((m) => m.type === 'route'));
-  const pcm = Buffer.alloc(641);
-  pcm[0] = 1;
-  pcm.writeInt16LE(12345, 1);
-  b.ws.send(pcm);
-  await wait(() => a.packets.length === 1);
-  expect(a.packets[0].subarray(0, 36).toString()).toBe(welcome(guest).self);
-  expect(a.packets[0].subarray(36)).toEqual(pcm);
-  expect(c.packets).toHaveLength(0);
-  // Live routes survive a brief signaling interruption without creating another identity.
-  guest.ws.close(4000, 'Synthetic reconnect');
-  b.ws.send(Buffer.from([4]));
-  await wait(() => a.packets.length === 2);
-  const removed = once(b.ws, 'close');
-  host.ws.send(
-    JSON.stringify({ v: 1, type: 'remove', peer: welcome(guest).self }),
+  const identity = (c: typeof host) => {
+    const welcome = c.messages.find((m) => m.type === 'welcome');
+    if (welcome?.type !== 'welcome') throw new Error('No welcome');
+    return welcome.self;
+  };
+  const signal = {
+    connection: randomUUID(),
+    signal: { description: { type: 'offer', sdp: 'v=0' } },
+  };
+  guest.ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'recording-signal',
+      to: identity(host),
+      signal,
+    }),
   );
-  await removed;
-  expect(b.ws.readyState).toBe(WebSocket.CLOSED);
-  a.ws.close();
-  c.ws.close();
-});
-
-it('rejects invitation tokens on the live relay and denies unadmitted publishers', async () => {
-  const { room, origin } = await fixture();
-  const guest = await client(origin, room.id, room.guestToken);
-  const welcome = guest.messages.find((m) => m.type === 'welcome');
-  if (welcome?.type !== 'welcome') throw new Error('No guest');
-  for (const token of [room.guestToken, welcome.mediaToken]) {
-    const ws = new WebSocket(
-      `${origin.replace('http:', 'ws:')}/rooms/${room.id}/live`,
-      { origin },
-    );
-    await once(ws, 'open');
-    const closed = once(ws, 'close');
-    ws.send(JSON.stringify({ type: 'auth', token }));
-    if (token === welcome.mediaToken) ws.send(Buffer.from([4]));
-    const [code] = await closed;
-    expect(code).toBe(1008);
-  }
+  await wait(() => host.messages.some((m) => m.type === 'recording-signal'));
+  expect(
+    host.messages.find((m) => m.type === 'recording-signal'),
+  ).toMatchObject({ from: identity(guest), signal });
+  guest.ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'recording-signal',
+      to: identity(third),
+      signal,
+    }),
+  );
+  await wait(() => guest.messages.some((m) => m.type === 'error'));
+  expect(third.messages.some((m) => m.type === 'recording-signal')).toBe(false);
 });
 
 it('requires separate OBS permission and keeps source recording active when OBS permission changes', async () => {

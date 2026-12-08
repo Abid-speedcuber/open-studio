@@ -47,6 +47,11 @@ export type CompileStatus = {
   directory?: string;
 };
 export interface DesktopBridge {
+  receiveRecording(
+    peer: string,
+    token: string,
+    request: import('../../protocol/src/recording.ts').RecordingRequest,
+  ): Promise<import('../../protocol/src/recording.ts').RecordingReply>;
   obsStatus(): Promise<import('../../protocol/src/obs.ts').ObsStatus>;
   setObsEnabled(
     enabled: boolean,

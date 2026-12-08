@@ -9,9 +9,10 @@ import {
 } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  LIVE_MAX_PACKET,
-  validLivePacket,
-} from '../../packages/protocol/src/live.ts';
+  RECORDING_PACKET_LIMIT,
+  type RecordingRequest,
+  type RecordingReply,
+} from '../../packages/protocol/src/recording.ts';
 import type { Segment } from '../storage/store.ts';
 import {
   MAX_MESSAGE_BYTES,
@@ -46,7 +47,8 @@ type Client = {
   lastPackageAt?: number;
   reminderAt: number;
   awaitingRecordingConsent?: boolean;
-  lastPackages: Map<string, { digest: string; ack: string }>;
+  lastPackages: Map<string, { digest: string; ack: RecordingReply }>;
+  recordingWork?: Promise<void>;
   window: number;
   count: number;
   timer: ReturnType<typeof setTimeout>;
@@ -74,12 +76,6 @@ export interface EmbeddedOptions {
 export class EmbeddedServer {
   private http?: Server;
   private wss?: WebSocketServer;
-  private mediaWss?: WebSocketServer;
-  private liveWss?: WebSocketServer;
-  private liveSockets = new Set<WebSocket>();
-  private liveOwners = new Map<Client, WebSocket>();
-  private liveRoutes = new Set<string>();
-  private mediaSockets = new Set<WebSocket>();
   private expectedUploads = new Set<string>();
   private finishedUploads = new Set<string>();
   private recordingStarted = 0;
@@ -215,7 +211,12 @@ export class EmbeddedServer {
     this.broadcast();
   }
   private peers() {
-    return [...this.clients].filter((c) => c.authenticated).map((c) => c.peer);
+    return [...this.clients]
+      .filter((c) => c.authenticated)
+      .map((c) => ({
+        ...c.peer,
+        recordingLease: this.expectedUploads.has(c.peer.id),
+      }));
   }
   private send(c: Client, message: ServerMessage) {
     if (c.ws.readyState === WebSocket.OPEN) {
@@ -267,16 +268,6 @@ export class EmbeddedServer {
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_MESSAGE_BYTES,
-      perMessageDeflate: false,
-    });
-    this.mediaWss = new WebSocketServer({
-      noServer: true,
-      maxPayload: 8 * 1024 * 1024 + 4096,
-      perMessageDeflate: false,
-    });
-    this.liveWss = new WebSocketServer({
-      noServer: true,
-      maxPayload: LIVE_MAX_PACKET,
       perMessageDeflate: false,
     });
     this.http = createServer(async (req, res) => {
@@ -383,10 +374,7 @@ export class EmbeddedServer {
         return;
       }
       const validPath =
-        this.room &&
-        (req.url === `/rooms/${this.room.id}/socket` ||
-          req.url === `/rooms/${this.room.id}/media` ||
-          req.url === `/rooms/${this.room.id}/live`);
+        this.room && req.url === `/rooms/${this.room.id}/socket`;
       const origin = req.headers.origin;
       const validHost =
         req.headers.host &&
@@ -398,25 +386,14 @@ export class EmbeddedServer {
         !origin ||
         !this.allowedOrigins.has(origin) ||
         !validHost ||
-        this.clients.size >= 8 ||
-        this.mediaSockets.size >= 8 ||
-        this.liveSockets.size >= 8
+        this.clients.size >= 8
       ) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         return;
       }
-      if (req.url?.endsWith('/live'))
-        this.liveWss!.handleUpgrade(req, socket, head, (ws) =>
-          this.acceptLive(ws),
-        );
-      else if (req.url?.endsWith('/media'))
-        this.mediaWss!.handleUpgrade(req, socket, head, (ws) =>
-          this.acceptMedia(ws),
-        );
-      else
-        this.wss!.handleUpgrade(req, socket, head, (ws) =>
-          this.accept(ws, origin),
-        );
+      this.wss!.handleUpgrade(req, socket, head, (ws) =>
+        this.accept(ws, origin),
+      );
     });
     await new Promise<void>((ok, fail) => {
       this.http!.once('error', fail);
@@ -538,7 +515,8 @@ export class EmbeddedServer {
             type: 'welcome',
             self: c.peer.id,
             mediaToken: c.mediaToken,
-            liveRelay: true,
+            liveRelay: false,
+            recordingTransport: 'webrtc',
             resumeToken: c.resumeToken,
             peers: this.peers(),
             locked: this.locked,
@@ -635,6 +613,27 @@ export class EmbeddedServer {
             }
           }
           this.broadcast();
+          return;
+        }
+        if (m.type === 'recording-signal') {
+          const target = [...this.clients].find(
+            (p) => p.authenticated && p.peer.id === m.to,
+          );
+          const guest = c.peer.role === 'guest' ? c : target;
+          if (
+            !target ||
+            c.peer.role === target.peer.role ||
+            !guest ||
+            (!(c.peer.admitted && target.peer.admitted) &&
+              !this.expectedUploads.has(guest.peer.id))
+          )
+            throw new Error('Recording connection is not authorized');
+          this.send(target, {
+            v: 1,
+            type: 'recording-signal',
+            from: c.peer.id,
+            signal: m.signal,
+          });
           return;
         }
         if (m.type === 'signal') {
@@ -831,10 +830,6 @@ export class EmbeddedServer {
     ws.on('error', () => ws.close(1011, 'Socket error'));
   }
   private removeClient(c: Client) {
-    this.liveOwners.get(c)?.close(4003, 'Participant left');
-    this.liveOwners.delete(c);
-    for (const key of this.liveRoutes)
-      if (key.split(':').includes(c.peer.id)) this.liveRoutes.delete(key);
     clearTimeout(c.timer);
     c.authenticated = false;
     if (c.peer.role === 'guest') {
@@ -878,185 +873,24 @@ export class EmbeddedServer {
     this.admissionWork = task.catch(() => {});
     return task;
   }
-  private acceptLive(ws: WebSocket) {
-    this.liveSockets.add(ws);
-    let owner: Client | undefined;
-    let window = Date.now(),
-      messages = 0,
-      bytes = 0;
-    const timer = setTimeout(
-      () => ws.close(1008, 'Live authentication timeout'),
-      10000,
+  recordingTransfer(
+    peer: string,
+    token: string,
+    request: RecordingRequest,
+  ): Promise<RecordingReply> {
+    const owner = [...this.clients].find(
+      (c) =>
+        c.authenticated &&
+        c.peer.role === 'guest' &&
+        c.peer.id === peer &&
+        typeof token === 'string' &&
+        /^[a-f0-9]{64}$/.test(token) &&
+        matches(token, hash(c.mediaToken)),
     );
-    const reply = (socket: WebSocket | undefined, value: unknown) => {
-      if (socket?.readyState === WebSocket.OPEN)
-        socket.send(JSON.stringify(value));
-    };
-    const notifyRoutes = () => {
-      if (!owner) return;
-      for (const key of this.liveRoutes) {
-        const ids = key.split(':');
-        if (!ids.includes(owner.peer.id)) continue;
-        const peer = [...this.clients].find(
-          (c) => c.peer.id === ids.find((id) => id !== owner!.peer.id),
-        );
-        if (!peer?.authenticated || !peer.peer.admitted || !owner.peer.admitted)
-          continue;
-        reply(ws, { type: 'route', peer: peer.peer.id });
-        reply(this.liveOwners.get(peer), {
-          type: 'route',
-          peer: owner.peer.id,
-        });
-      }
-    };
-    ws.on('message', (raw, binary) => {
-      try {
-        const packet = Buffer.concat(
-          Array.isArray(raw) ? raw : [Buffer.from(raw as Buffer)],
-        );
-        if (Date.now() - window >= 1000) {
-          window = Date.now();
-          messages = bytes = 0;
-        }
-        if (++messages > 250 || (bytes += packet.length) > 600 * 1024)
-          throw new Error('Live rate limit');
-        if (!owner) {
-          if (binary || packet.length > 256)
-            throw new Error('Authenticate live first');
-          const message = JSON.parse(packet.toString());
-          owner = [...this.clients].find(
-            (c) =>
-              c.authenticated &&
-              message.type === 'auth' &&
-              typeof message.token === 'string' &&
-              /^[a-f0-9]{64}$/.test(message.token) &&
-              matches(message.token, hash(c.mediaToken)),
-          );
-          if (!owner) throw new Error('Invalid live capability');
-          clearTimeout(timer);
-          this.liveOwners.get(owner)?.close(4001, 'Live route replaced');
-          this.liveOwners.set(owner, ws);
-          reply(ws, { type: 'ready' });
-          notifyRoutes();
-          return;
-        }
-        if (
-          !owner.authenticated ||
-          !owner.peer.admitted ||
-          this.liveOwners.get(owner) !== ws
-        )
-          throw new Error('Admission required');
-        if (!binary) {
-          if (packet.length > 256) throw new Error('Invalid live control');
-          const message = JSON.parse(packet.toString());
-          const peer = [...this.clients].find(
-            (c) =>
-              c !== owner &&
-              c.authenticated &&
-              c.peer.admitted &&
-              c.peer.id === message.peer,
-          );
-          if (message.type !== 'relay' || !peer)
-            throw new Error('Invalid live recipient');
-          this.liveRoutes.add([owner.peer.id, peer.peer.id].sort().join(':'));
-          notifyRoutes();
-          return;
-        }
-        if (!validLivePacket(packet)) throw new Error('Invalid live packet');
-        const routed = Buffer.concat([
-          Buffer.from(owner.peer.id, 'ascii'),
-          packet,
-        ]);
-        for (const [peer, socket] of this.liveOwners) {
-          if (
-            peer === owner ||
-            !peer.authenticated ||
-            !peer.peer.admitted ||
-            !this.liveRoutes.has([owner.peer.id, peer.peer.id].sort().join(':'))
-          )
-            continue;
-          if (socket.readyState !== WebSocket.OPEN) continue;
-          // A congested TCP stream must reconnect instead of playing an ever-growing delay.
-          if (socket.bufferedAmount > 128 * 1024) {
-            socket.terminate();
-            continue;
-          }
-          if (socket.bufferedAmount > (packet[0] === 2 ? 8192 : 64 * 1024))
-            continue;
-          socket.send(routed, { binary: true });
-        }
-      } catch {
-        reply(ws, { type: 'error' });
-        ws.close(1008, 'Live relay rejected');
-      }
-    });
-    ws.on('close', () => {
-      clearTimeout(timer);
-      this.liveSockets.delete(ws);
-      if (owner && this.liveOwners.get(owner) === ws)
-        this.liveOwners.delete(owner);
-    });
-    ws.on('error', () => ws.close());
-  }
-  private acceptMedia(ws: WebSocket) {
-    this.mediaSockets.add(ws);
-    const mediaRate = { window: Date.now(), count: 0 };
-    let owner: Client | undefined,
-      busy = false;
-    let assembly:
-      | {
-          parts: Buffer[];
-          bytes: number;
-          expected: number;
-          timer: ReturnType<typeof setTimeout>;
-        }
-      | undefined;
-    const timer = setTimeout(
-      () => ws.close(1008, 'Media authentication timeout'),
-      10_000,
-    );
-    const reply = (value: unknown) => {
-      if (ws.bufferedAmount > 128 * 1024) {
-        ws.close(1008, 'Slow media consumer');
-        return;
-      }
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
-    };
-    ws.on('message', async (raw, binary) => {
-      try {
-        if (!rateAllowed(mediaRate, Date.now(), 18000))
-          throw new Error('Media message rate limit');
-        if (busy) throw new Error('One media package may be in flight');
-        busy = true;
-        if (!owner) {
-          if (
-            binary ||
-            (Array.isArray(raw)
-              ? raw.reduce((sum, part) => sum + part.length, 0)
-              : raw.byteLength) > 1024
-          )
-            throw new Error('Authenticate media first');
-          const message = JSON.parse(raw.toString());
-          owner = [...this.clients].find(
-            (c) =>
-              c.authenticated &&
-              c.peer.role === 'guest' &&
-              typeof message.token === 'string' &&
-              /^[a-f0-9]{64}$/.test(message.token) &&
-              matches(message.token, hash(c.mediaToken)),
-          );
-          if (!owner) throw new Error('Invalid media capability');
-          clearTimeout(timer);
-          if (
-            this.recording.active &&
-            owner.peer.consent &&
-            !owner.peer.recordingExempt &&
-            !owner.peer.recordingIssue
-          )
-            this.finishedUploads.delete(owner.peer.id);
-          reply({ type: 'ready' });
-          return;
-        }
+    if (!owner)
+      return Promise.reject(new Error('Invalid recording capability'));
+    const task = (owner.recordingWork || Promise.resolve()).then(
+      async (): Promise<RecordingReply> => {
         if (
           !owner.authenticated ||
           (!owner.peer.admitted && !this.expectedUploads.has(owner.peer.id)) ||
@@ -1066,73 +900,40 @@ export class EmbeddedServer {
             !this.expectedUploads.has(owner.peer.id))
         )
           throw new Error('Recording consent and admission required');
-        if (!binary) {
+        if (!request || typeof request !== 'object')
+          throw new Error('Invalid recording command');
+        if (request.type === 'auth') {
           if (
-            (Array.isArray(raw)
-              ? raw.reduce((sum, part) => sum + part.length, 0)
-              : raw.byteLength) > 1024
+            this.recording.active &&
+            owner.peer.consent &&
+            !owner.peer.recordingExempt &&
+            !owner.peer.recordingIssue
           )
-            throw new Error('Invalid completion message');
-          const message = JSON.parse(raw.toString());
-          if (message.type === 'package') {
-            if (
-              assembly ||
-              !Number.isSafeInteger(message.bytes) ||
-              message.bytes < 5 ||
-              message.bytes > 8 * 1024 * 1024 + 4096
-            )
-              throw new Error('Invalid recording package preparation');
-            assembly = {
-              parts: [],
-              bytes: 0,
-              expected: message.bytes,
-              timer: setTimeout(
-                () => ws.close(1008, 'Package transfer timeout'),
-                15000,
-              ),
-            };
-            reply({ type: 'package-ready' });
-            return;
-          }
-          if (assembly)
-            throw new Error('Recording package transfer in progress');
-          if (message.type === 'status') {
-            reply({ type: 'status', recording: this.recordingView() });
-            return;
-          }
+            this.finishedUploads.delete(owner.peer.id);
+          return { type: 'ready', recording: this.recordingView() };
+        }
+        if (request.type === 'status')
+          return { type: 'status', recording: this.recordingView() };
+        if (request.type === 'done') {
           if (
-            message.type !== 'done' ||
-            message.takeId !== this.recording.takeId ||
+            request.takeId !== this.recording.takeId ||
             !this.expectedUploads.has(owner.peer.id)
           )
             throw new Error('Invalid take completion');
           this.finishedUploads.add(owner.peer.id);
-          reply({ type: 'done' });
-          return;
+          return { type: 'done' };
         }
-        let packet = Buffer.concat(
-          Array.isArray(raw) ? raw : [Buffer.from(raw as Buffer)],
-        );
-        if (assembly) {
-          if (
-            !packet.length ||
-            packet.length > 16384 ||
-            assembly.bytes + packet.length > assembly.expected ||
-            assembly.parts.length >= 1024
-          )
-            throw new Error('Invalid recording package fragment');
-          assembly.parts.push(packet);
-          assembly.bytes += packet.length;
-          assembly.timer.refresh();
-          if (assembly.bytes < assembly.expected) return;
-          clearTimeout(assembly.timer);
-          packet = Buffer.concat(assembly.parts, assembly.bytes);
-          assembly = undefined;
-        }
-        if (packet.length < 5) throw new Error('Invalid media package');
+        if (
+          request.type !== 'package' ||
+          !(request.bytes instanceof ArrayBuffer) ||
+          request.bytes.byteLength < 5 ||
+          request.bytes.byteLength > RECORDING_PACKET_LIMIT
+        )
+          throw new Error('Invalid recording package');
+        const packet = Buffer.from(request.bytes);
         const headerSize = packet.readUInt32BE(0);
         if (headerSize > 4096 || headerSize + 4 >= packet.length)
-          throw new Error('Invalid media header');
+          throw new Error('Invalid recording header');
         const meta = JSON.parse(
           packet.subarray(4, headerSize + 4).toString('utf8'),
         );
@@ -1145,12 +946,9 @@ export class EmbeddedServer {
           throw new Error('Unauthorized recording take');
         const digest = createHash('sha256').update(packet).digest('hex');
         const previous = owner.lastPackages.get(meta.kind);
-        if (previous?.digest === digest) {
-          if (ws.readyState === WebSocket.OPEN) ws.send(previous.ack);
-          return;
-        }
+        if (previous?.digest === digest) return previous.ack;
         if (!this.options.writeSegment)
-          throw new Error('Recording uploads unavailable');
+          throw new Error('Recording persistence unavailable');
         const result = await this.options
           .writeSegment({
             ...meta,
@@ -1167,33 +965,25 @@ export class EmbeddedServer {
           owner.peer.recordingStalled = false;
           this.broadcast();
         }
-        const ack = JSON.stringify({
+        const ack: RecordingReply = {
           type: 'ack',
           kind: meta.kind,
           sequence: meta.sequence,
           ...(meta.epoch ? { epoch: meta.epoch } : {}),
           result,
           recording: this.recordingView(),
-        });
+        };
         owner.lastPackages.set(meta.kind, { digest, ack });
-        if (ws.readyState === WebSocket.OPEN) ws.send(ack);
-      } catch (error) {
-        reply({
-          type: 'error',
-          message:
-            error instanceof Error ? error.message : 'Media upload failed',
-        });
-        ws.close(1008, 'Media upload rejected');
-      } finally {
-        busy = false;
-      }
-    });
-    ws.on('close', () => {
-      clearTimeout(timer);
-      if (assembly) clearTimeout(assembly.timer);
-      this.mediaSockets.delete(ws);
-    });
-    ws.on('error', () => ws.close());
+        return ack;
+      },
+    );
+    // A replacement data channel may retry while an old channel's disk write is
+    // still finishing. Serialize per guest so lost ACKs never duplicate a write.
+    owner.recordingWork = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
   }
   async close() {
     this.closing = true;
@@ -1222,12 +1012,6 @@ export class EmbeddedServer {
       ),
     );
     this.clients.clear();
-    for (const ws of this.mediaSockets) ws.terminate();
-    for (const ws of this.liveSockets) ws.terminate();
-    this.liveOwners.clear();
-    this.liveRoutes.clear();
-    this.liveWss?.close();
-    this.mediaWss?.close();
     this.wss?.close();
     const server = this.http;
     this.http = undefined;

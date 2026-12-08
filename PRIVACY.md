@@ -4,10 +4,10 @@ Open Studio runs on the host’s computer. It has no analytics, advertising, ext
 
 ## Network connections
 
-- The host serves the guest UI, room coordination, recording uploads, and optional live compatibility relay through its configured endpoint.
+- The host serves the guest UI and room coordination through its configured endpoint. Live media and recording packages travel over encrypted WebRTC; recording packages use reliable ordered data channels and are acknowledged after native host persistence.
 - Direct calls use encrypted WebRTC. Participants may learn each other’s network addresses. Custom STUN/TURN can be configured; remote studios use Cloudflare public STUN by default unless disabled. Local-computer-only studios do not add public STUN. STUN sees discovery requests and addresses, not recordings; TURN relays encrypted WebRTC traffic.
 - Optional ngrok downloads/updates contact its vendor. The app keeps a private agent and configuration rather than reusing system credentials. Starting a tunnel exposes the guest service through that provider.
-- A tunnel or reverse proxy that terminates TLS can access recording uploads and compatibility-call media. These routes use HTTPS/WSS but have no additional application-layer end-to-end encryption against that provider.
+- A tunnel or reverse proxy that terminates TLS can access the pages and room coordination it serves, including names and connection metadata. Live media and recording payloads do not use HTTP/WebSocket tunnel routes. As with any provider serving application code, trust in that provider is still required.
 - Endpoint checks contact the configured host URL. The optional legacy Cloudflare adapter contacts its operator only when deliberately configured.
 
 ## Stored data

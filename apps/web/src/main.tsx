@@ -1237,9 +1237,10 @@ function App() {
                   stream={p.stream}
                   name={p.participant.name}
                   status={
-                    p.state === 'connected' &&
-                    p.stats?.route?.startsWith('host relay')
-                      ? 'Connected · host relay'
+                    p.state === 'connected'
+                      ? p.stats?.route === 'relayed'
+                        ? 'Connected · TURN'
+                        : 'Connected · direct'
                       : p.state
                   }
                   stats={p.stats}

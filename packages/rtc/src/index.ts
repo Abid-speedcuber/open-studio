@@ -1,4 +1,5 @@
 import type { Signal } from '../../protocol/src/index';
+import { RECORDING_CHANNEL } from '../../protocol/src/recording';
 export interface PeerStats {
   rttMs?: number;
   jitterMs?: number;
@@ -33,9 +34,28 @@ export class Peer {
       direction?: RTCRtpTransceiverDirection;
       videoBitrate?: number;
       videoScale?: number;
+      dataOnly?: boolean;
+      onDataChannel?: (channel: RTCDataChannel) => void;
     } = {},
   ) {
     this.pc = new RTCPeerConnection(config);
+    this.pc.ondatachannel = ({ channel }) => {
+      if (
+        !options.onDataChannel ||
+        channel.label !== RECORDING_CHANNEL ||
+        channel.protocol !== RECORDING_CHANNEL
+      )
+        channel.close();
+      else options.onDataChannel(channel);
+    };
+    if (options.onDataChannel && !polite) {
+      options.onDataChannel(
+        this.pc.createDataChannel(RECORDING_CHANNEL, {
+          ordered: true,
+          protocol: RECORDING_CHANNEL,
+        }),
+      );
+    }
     const remote = new MediaStream();
     this.pc.ontrack = (e) => {
       if (!remote.getTracks().some((t) => t.id === e.track.id))
@@ -87,7 +107,7 @@ export class Peer {
         }, 3000);
     };
     // Receive-only peers still need media sections and an initial offer.
-    for (const kind of options.direction === 'recvonly'
+    for (const kind of options.dataOnly || options.direction === 'recvonly'
       ? []
       : (['audio', 'video'] as const)) {
       const track = stream.getTracks().find((t) => t.kind === kind);
@@ -226,6 +246,7 @@ export class Peer {
     this.pc.onnegotiationneeded = null;
     this.pc.onicecandidate = null;
     this.pc.ontrack = null;
+    this.pc.ondatachannel = null;
     this.pc.onconnectionstatechange = null;
     this.pc.close();
   }

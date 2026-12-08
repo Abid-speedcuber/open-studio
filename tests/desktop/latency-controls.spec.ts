@@ -61,26 +61,31 @@ test('stages ahead of ACKs and safely changes destination while a take is active
     await guest.addInitScript(() => {
       const held = {
         active: true,
-        acks: [] as { socket: WebSocket; data: string }[],
+        acks: [] as { socket: RTCDataChannel; data: string }[],
       };
       (window as unknown as { heldUploads: typeof held }).heldUploads = held;
-      const Original = window.WebSocket;
-      window.WebSocket = class extends Original {
-        constructor(url: string | URL, protocols?: string | string[]) {
-          super(url, protocols);
-          if (String(url).endsWith('/media'))
-            this.addEventListener('message', (event) => {
-              if (
-                held.active &&
-                typeof event.data === 'string' &&
-                JSON.parse(event.data).type === 'ack'
-              ) {
-                event.stopImmediatePropagation();
-                held.acks.push({ socket: this, data: event.data });
-              }
-            });
-          if (String(url).endsWith('/socket'))
-            (window as unknown as { testSignal: WebSocket }).testSignal = this;
+      const bind = (channel: RTCDataChannel) => {
+        channel.addEventListener('message', (event) => {
+          if (
+            held.active &&
+            typeof event.data === 'string' &&
+            JSON.parse(event.data).type === 'ack'
+          ) {
+            event.stopImmediatePropagation();
+            held.acks.push({ socket: channel, data: event.data });
+          }
+        });
+      };
+      const Peer = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends Peer {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          this.addEventListener('datachannel', (event) => bind(event.channel));
+        }
+        createDataChannel(label: string, options?: RTCDataChannelInit) {
+          const channel = super.createDataChannel(label, options);
+          bind(channel);
+          return channel;
         }
       };
     });
@@ -178,7 +183,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
         window as unknown as {
           heldUploads: {
             active: boolean;
-            acks: { socket: WebSocket; data: string }[];
+            acks: { socket: RTCDataChannel; data: string }[];
           };
         }
       ).heldUploads;
@@ -309,7 +314,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
         window as unknown as {
           heldUploads: {
             active: boolean;
-            acks: { socket: WebSocket; data: string }[];
+            acks: { socket: RTCDataChannel; data: string }[];
           };
         }
       ).heldUploads;

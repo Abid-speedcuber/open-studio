@@ -34,7 +34,7 @@ Build from source using the commands below. Build outputs are written to `releas
 5. Get recording consent, then start the take. Stop and wait for **Take saved / Saved on host** before closing anything.
 6. Compile to independent WAV tracks and WebM or MP4 video. FFmpeg is included in packaged builds.
 
-Guest media and uploads need trusted HTTPS outside the host computer. The proxy/tunnel must forward HTTP and WebSocket traffic. See [network troubleshooting](docs/TROUBLESHOOTING.md).
+Guest device access needs trusted HTTPS outside the host computer. The proxy/tunnel serves invite pages and forwards room signaling WebSockets. Live audio/video and source recording packages travel over encrypted WebRTC, directly or through a host-configured TURN server; they never use the tunnel. See [network troubleshooting](docs/TROUBLESHOOTING.md).
 
 ## Recording and recovery
 
@@ -87,11 +87,11 @@ See [building and development](docs/BUILDING.md) for native dependencies, Window
 
 ## Current limits
 
-Direct WebRTC is preferred; remote studios use optional public STUN and can fall back to the host’s HTTPS compatibility relay. That fallback uses reduced-resolution video at up to 15 fps and a bounded audio jitter buffer; it is not a full-quality broadcast transport. Host hardware, upload bandwidth, network restrictions, and tunnel-provider limits affect the call. Numerical end-to-end latency improvements have not been established.
+Direct WebRTC is preferred; remote studios use optional public STUN. Hosts can configure TURN under **Settings → Connection → Advanced ICE configuration** for networks that block direct connections. Both live media and reliable recording data channels use that configuration. There is no HTTP/WebSocket media fallback: blocked connections show TURN guidance instead. Ngrok handles invite pages, admission, signaling and participant status, so its transfer allowance is not used for call or recording payloads. Page downloads and coordination still count toward provider limits. Direct transfers have no Open Studio monthly cap; TURN providers and internet connections have their own limits and costs. Numerical end-to-end latency improvements have not been established.
 
 Recordings are compressed, source clocks are not drift-corrected, and multi-hour/crash/device testing is still limited. Short signaling interruptions retain identity for up to 60 seconds; a full reload is a fresh join. Device/screen changes split only that person’s local track into timestamped capture periods; the host’s take keeps running. Guests can ask the host for recording exclusion or leave; they cannot stop the take. An upload or source failure marks that track for attention while other tracks continue. Changing storage folders leaves the active take in its original folder and applies the new location to subsequent takes.
 
-Tunnel/reverse-proxy providers that terminate TLS can access uploads and compatibility-relay media. Those routes have no extra application-layer end-to-end encryption. See [privacy](PRIVACY.md).
+WebRTC encrypts media and recording packages in transit, including when TURN relays them. Tunnel/reverse-proxy providers can access the guest pages and room coordination they serve. See [privacy](PRIVACY.md).
 
 ## Contribute
 

@@ -659,6 +659,20 @@ app.whenReady().then(async () => {
             server.prepareRecording(take.id);
             return take;
           }
+        case 'receiveRecording':
+          if (
+            !server ||
+            typeof args[0] !== 'string' ||
+            typeof args[1] !== 'string' ||
+            !args[2] ||
+            typeof args[2] !== 'object'
+          )
+            throw new Error('No authorized recording connection');
+          return server.recordingTransfer(
+            args[0],
+            args[1],
+            args[2] as import('../../../packages/protocol/src/recording.ts').RecordingRequest,
+          );
         case 'writeSegment':
           if (!store || typeof args[0] !== 'object' || args[0] === null)
             throw new Error('No recording destination');

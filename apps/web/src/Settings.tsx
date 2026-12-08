@@ -524,10 +524,10 @@ export function Settings({
               <details>
                 <summary>Advanced ICE configuration</summary>
                 <p className="hint">
-                  Direct WebRTC is preferred. If it is blocked, live audio and
-                  reduced-resolution video automatically use the host’s HTTPS
-                  connection. Recording quality is unchanged. Configure
-                  STUN/TURN here for higher-quality remote calls.
+                  Calls and recording packages use WebRTC directly or your TURN
+                  server. Ngrok carries invite pages and room coordination only.
+                  Configure TURN if a network blocks direct connections. Changes
+                  apply to the next studio.
                 </p>
                 <label>
                   STUN URLs (comma separated)

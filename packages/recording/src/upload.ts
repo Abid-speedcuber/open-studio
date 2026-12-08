@@ -1,3 +1,4 @@
+import { RECORDING_CHUNK_SIZE } from '../../protocol/src/recording';
 import type { RecordingState } from '../../protocol/src/index';
 import type { NativeSegment } from '../../platform/src/index';
 const LIMIT = 128 * 1024 * 1024;
@@ -204,7 +205,7 @@ export function encodePackage(segment: NativeSegment) {
 }
 /** Stop-and-wait, durable host ACKs and bounded persistent guest backlog. */
 export class GuestUpload {
-  private socket?: WebSocket;
+  private socket?: RTCDataChannel;
   private closed = false;
   private failure?: Error;
   private pending = 0;
@@ -220,8 +221,7 @@ export class GuestUpload {
   private cleanupWork: Promise<void> = Promise.resolve();
   private controlTimer: ReturnType<typeof setInterval>;
   constructor(
-    private origin: string,
-    private roomId: string,
+    private connection: { open(): Promise<RTCDataChannel> },
     private token: string,
     private report: (pending: number) => void = () => {},
     private recordingUpdate: (state: RecordingState) => void = () => {},
@@ -248,24 +248,21 @@ export class GuestUpload {
   }
   private async connect() {
     if (this.closed) throw new Error('Recording upload closed');
-    if (this.socket?.readyState === WebSocket.OPEN) return this.socket;
-    const endpoint = new URL(`/rooms/${this.roomId}/media`, this.origin);
-    endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(endpoint);
+    if (this.socket?.readyState === 'open') return this.socket;
+    const socket = await this.connection.open();
+    if (this.closed) throw new Error('Recording upload closed');
     this.socket = socket;
     await this.exchange(
       socket,
-      () => socket.send(JSON.stringify({ token: this.token })),
+      () => socket.send(JSON.stringify({ type: 'auth', token: this.token })),
       'ready',
-      true,
     );
     return socket;
   }
   private exchange(
-    socket: WebSocket,
+    socket: RTCDataChannel,
     send: () => void | Promise<void>,
     expected: string,
-    opening = false,
     segment?: NativeSegment,
   ) {
     return new Promise<void>((resolve, reject) => {
@@ -274,7 +271,6 @@ export class GuestUpload {
         socket.removeEventListener('message', message);
         socket.removeEventListener('close', failed);
         socket.removeEventListener('error', failed);
-        socket.removeEventListener('open', dispatch);
       };
       const failed = () => {
         clean();
@@ -323,11 +319,10 @@ export class GuestUpload {
           failed();
         }
       };
-      if (opening) socket.addEventListener('open', dispatch, { once: true });
-      else dispatch();
+      dispatch();
     });
   }
-  private async retry(action: (socket: WebSocket) => Promise<void>) {
+  private async retry(action: (socket: RTCDataChannel) => Promise<void>) {
     const deadline = Date.now() + 55_000;
     while (!this.closed) {
       try {
@@ -345,6 +340,32 @@ export class GuestUpload {
       }
     }
     throw new Error('Recording upload closed; pending packages are preserved');
+  }
+  private capacity(socket: RTCDataChannel) {
+    return new Promise<void>((resolve, reject) => {
+      const clean = () => {
+        clearTimeout(timer);
+        socket.removeEventListener('bufferedamountlow', ready);
+        socket.removeEventListener('close', failed);
+        socket.removeEventListener('error', failed);
+      };
+      const ready = () => {
+        clean();
+        resolve();
+      };
+      const failed = () => {
+        clean();
+        reject(new Error('Recording connection interrupted; backups retained'));
+      };
+      const timer = setTimeout(failed, 10000);
+      socket.bufferedAmountLowThreshold = 64 * 1024;
+      socket.addEventListener('bufferedamountlow', ready, { once: true });
+      socket.addEventListener('close', failed, { once: true });
+      socket.addEventListener('error', failed, { once: true });
+      if (socket.readyState !== 'open') failed();
+      else if (socket.bufferedAmount <= socket.bufferedAmountLowThreshold)
+        ready();
+    });
   }
   write(segment: NativeSegment) {
     this.report(++this.pending);
@@ -370,34 +391,43 @@ export class GuestUpload {
           await this.exchange(
             socket,
             async () => {
-              // WebSocket ordering guarantees preparation precedes its pieces;
+              // Reliable ordered DataChannel delivery guarantees preparation precedes its pieces;
               // do not add a separate network roundtrip before every package.
               socket.send(
                 JSON.stringify({ type: 'package', bytes: packet.length }),
               );
               const deadline = Date.now() + 55_000;
-              for (let offset = 0; offset < packet.length; offset += 16384) {
-                while (socket.bufferedAmount > 16384) {
+              for (
+                let offset = 0;
+                offset < packet.length;
+                offset += RECORDING_CHUNK_SIZE
+              ) {
+                if (socket.bufferedAmount > 256 * 1024) {
                   if (
                     this.closed ||
-                    socket.readyState !== WebSocket.OPEN ||
+                    socket.readyState !== 'open' ||
                     Date.now() > deadline
                   )
                     throw new Error(
                       'Recording transfer interrupted; backup retained',
                     );
-                  await new Promise((resolve) => setTimeout(resolve, 10));
+                  await this.capacity(socket);
                 }
-                if (this.closed || socket.readyState !== WebSocket.OPEN)
+                if (this.closed || socket.readyState !== 'open')
                   throw new Error('Recording transport disconnected');
-                socket.send(packet.subarray(offset, offset + 16384));
-                await new Promise((resolve) =>
-                  setTimeout(resolve, this.courtesyDelay),
+                socket.send(
+                  packet.subarray(offset, offset + RECORDING_CHUNK_SIZE),
                 );
+                if (
+                  this.courtesyDelay > 2 &&
+                  document.visibilityState !== 'hidden'
+                )
+                  await new Promise((resolve) =>
+                    setTimeout(resolve, this.courtesyDelay),
+                  );
               }
             },
             'ack',
-            false,
             saved,
           );
         });
@@ -445,20 +475,26 @@ export class GuestUpload {
     clearInterval(this.controlTimer);
     await this.flush();
     this.busy = true;
-    await this.retry((socket) =>
-      this.exchange(
-        socket,
-        () => socket.send(JSON.stringify({ type: 'done', takeId })),
-        'done',
-      ),
-    );
+    try {
+      await this.retry((socket) =>
+        this.exchange(
+          socket,
+          () => socket.send(JSON.stringify({ type: 'done', takeId })),
+          'done',
+        ),
+      );
+    } finally {
+      this.busy = false;
+    }
   }
+
   close() {
     clearInterval(this.controlTimer);
     this.closed = true;
     this.hotPackages.clear();
     this.hotBytes = 0;
-    this.socket?.close();
+    if (this.busy || this.pending) this.socket?.close();
+    this.socket = undefined;
   }
 }
 export async function downloadPendingPackages() {
