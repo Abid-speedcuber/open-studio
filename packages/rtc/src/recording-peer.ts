@@ -135,6 +135,7 @@ export class RecordingPeer {
         reject,
         timer: setTimeout(() => {
           this.waiters.delete(waiter);
+          this.restart();
           reject(
             new Error(
               'Waiting for a WebRTC recording connection. Configure TURN if this network blocks direct connections.',
