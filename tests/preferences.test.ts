@@ -133,3 +133,41 @@ it('migrates the old raw speaker-unsafe default once and then preserves an expli
     (await new PreferencesStore(root, codec).load()).echoCancellation,
   ).toBe(false);
 });
+
+it('defaults to unlimited recording storage and migrates the former default only once', async () => {
+  const { root, codec } = await fixture();
+  const old = structuredClone(defaultPreferences);
+  delete old.recordingStorageDefaults;
+  old.host.quotaGiB = 50;
+  await writeFile(
+    join(root, 'preferences.json'),
+    JSON.stringify({ preferences: old }),
+  );
+  const store = new PreferencesStore(root, codec);
+  expect((await store.load()).host.quotaGiB).toBe(0);
+  const chosen = store.get();
+  chosen.host.quotaGiB = 50;
+  await store.save(chosen);
+  expect((await new PreferencesStore(root, codec).load()).host.quotaGiB).toBe(
+    50,
+  );
+  const unlimited = store.get();
+  unlimited.host.quotaGiB = 0;
+  await store.save(unlimited);
+  expect((await new PreferencesStore(root, codec).load()).host.quotaGiB).toBe(
+    0,
+  );
+});
+it('preserves legacy custom recording budgets', async () => {
+  const { root, codec } = await fixture();
+  const old = structuredClone(defaultPreferences);
+  delete old.recordingStorageDefaults;
+  old.host.quotaGiB = 123;
+  await writeFile(
+    join(root, 'preferences.json'),
+    JSON.stringify({ preferences: old }),
+  );
+  expect((await new PreferencesStore(root, codec).load()).host.quotaGiB).toBe(
+    123,
+  );
+});

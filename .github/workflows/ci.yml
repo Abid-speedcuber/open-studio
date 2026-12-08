@@ -20,10 +20,13 @@ jobs:
       - run: npm run audit:licenses
       - run: npm run build:desktop
       - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --config playwright.guest.config.ts
       - run: xvfb-run -a npm run test:desktop -- tests/desktop/webrtc-recording.spec.ts
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: transport-test-results
-          path: test-results/native
+          path: |
+            test-results/native
+            test-results/guest
           if-no-files-found: ignore

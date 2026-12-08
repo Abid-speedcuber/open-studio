@@ -311,8 +311,16 @@ export function ObsMode({
                   capture and connection quality.
                 </li>
                 <li>
-                  Enable Control audio via OBS. Avoid also capturing the same
-                  call through desktop audio.
+                  Enable Control audio via OBS and set Audio Monitoring to
+                  Monitor Off in Advanced Audio Properties. Listen through Open
+                  Studio to avoid hearing the call twice or your own delayed
+                  microphone.
+                </li>
+                <li>
+                  Capture each participant once: use the group scene or solo
+                  audio sources. Avoid duplicate Desktop Audio and Mic/Aux
+                  capture, and close any source links playing in another browser
+                  tab. Use Video only links for additional visual layouts.
                 </li>
                 <li>
                   Leave Shutdown source when not visible and Refresh browser
@@ -323,9 +331,8 @@ export function ObsMode({
                 Links work only on this computer and expire when output is
                 disabled, rotated or the studio closes. Up to 8 viewer pages.
                 Each output costs host encoding resources. A consenting guest’s
-                direct feed to the host may use up to 2.5 Mbps; compatibility
-                feeds remain reduced resolution. Local deafen/volume affects
-                your monitoring, not OBS.
+                feed to the host may use up to 2.5 Mbps. Local deafen/volume
+                affects your monitoring, not OBS.
               </p>
               <button
                 disabled={busy}

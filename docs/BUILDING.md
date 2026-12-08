@@ -82,7 +82,7 @@ To test a packaged Linux app, set `STUDIO_DESKTOP_EXECUTABLE` to its absolute ex
 Close the host before merging a downloaded guest backup:
 
 ```sh
-python3 scripts/recover-pending.py guest.ospack --recordings /path/to/recordings
+python3 scripts/recover-pending.py guest.zip --recordings /path/to/recordings
 ```
 
 Use `--interrupted` only for a crash-interrupted take still marked recording, after closing the host. Recovery checks participant/session identity, package order and integrity, and refuses overwrites. Keep originals. Compile afterward using the app or the per-take compilation script.

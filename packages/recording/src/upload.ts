@@ -1,7 +1,13 @@
 import { RECORDING_CHUNK_SIZE } from '../../protocol/src/recording';
 import type { RecordingState } from '../../protocol/src/index';
 import type { NativeSegment } from '../../platform/src/index';
-const LIMIT = 128 * 1024 * 1024;
+import {
+  guestBackupLimitBytes,
+  refreshGuestBackupStorage,
+} from './backup-settings';
+import { writeZip } from './zip';
+import { TransferBudget, type CallPressure } from './transfer-budget';
+import recoveryScript from '../../../scripts/recover-pending.py?raw';
 type Pending = { id: string; size: number; segment: NativeSegment };
 let sharedDatabase: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
@@ -100,6 +106,17 @@ async function commitBackups(
 ) {
   if (!segments.length && !acknowledged.length) return;
   const db = await database();
+  if (segments.length) {
+    const bytes = await new Promise<number>((resolve, reject) => {
+      const request = db
+        .transaction('metadata')
+        .objectStore('metadata')
+        .get('bytes');
+      request.onsuccess = () => resolve(Number(request.result) || 0);
+      request.onerror = () => reject(request.error);
+    });
+    await refreshGuestBackupStorage(bytes);
+  }
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(['packages', 'metadata'], 'readwrite', {
       durability: segments.length ? 'strict' : 'relaxed',
@@ -117,7 +134,8 @@ async function commitBackups(
       if (
         !Number.isSafeInteger(total) ||
         total < removed ||
-        total + added - removed > LIMIT
+        (segments.length > 0 &&
+          total + added - removed > guestBackupLimitBytes())
       ) {
         tx.abort();
         return;
@@ -135,7 +153,7 @@ async function commitBackups(
     tx.onabort = tx.onerror = () =>
       reject(
         new Error(
-          'Local recording backup is full or unavailable. Pending packages are preserved.',
+          'Guest backup allowance or available storage reached. Existing packages are preserved; download a backup ZIP.',
         ),
       );
   });
@@ -160,15 +178,19 @@ export async function pendingPackageSummary(): Promise<{
   bytes: number;
 }> {
   const db = await database();
-  return await new Promise((resolve, reject) => {
-    const tx = db.transaction(['packages', 'metadata'], 'readonly');
-    const count = tx.objectStore('packages').count();
-    const bytes = tx.objectStore('metadata').get('bytes');
-    tx.oncomplete = () =>
-      resolve({ count: count.result, bytes: bytes.result || 0 });
-    tx.onabort = tx.onerror = () =>
-      reject(new Error('Could not read recording backup usage'));
-  });
+  const summary = await new Promise<{ count: number; bytes: number }>(
+    (resolve, reject) => {
+      const tx = db.transaction(['packages', 'metadata'], 'readonly');
+      const count = tx.objectStore('packages').count();
+      const bytes = tx.objectStore('metadata').get('bytes');
+      tx.oncomplete = () =>
+        resolve({ count: count.result, bytes: bytes.result || 0 });
+      tx.onabort = tx.onerror = () =>
+        reject(new Error('Could not read recording backup usage'));
+    },
+  );
+  await refreshGuestBackupStorage(summary.bytes);
+  return summary;
 }
 
 function packageId(s: NativeSegment) {
@@ -212,9 +234,15 @@ export class GuestUpload {
   private hotPackages = new Map<string, NativeSegment>();
   private hotBytes = 0;
   private busy = false;
-  private courtesyDelay = 2;
-  setCallPressure(rttMs: number) {
-    this.courtesyDelay = rttMs > 500 ? 20 : rttMs > 250 ? 8 : 2;
+  private budget = new TransferBudget();
+  setCallPressure(value: CallPressure) {
+    this.budget.update(value);
+  }
+  get failed() {
+    return !!this.failure;
+  }
+  get transferPaused() {
+    return this.budget.bytesPerSecond === 0;
   }
   private controlWork: Promise<void> = Promise.resolve();
   private transfers: Promise<void> = Promise.resolve();
@@ -277,7 +305,18 @@ export class GuestUpload {
         socket.close();
         reject(new Error('Recording transport disconnected'));
       };
-      const timer = setTimeout(failed, segment ? 60_000 : 10_000);
+      const timer = setTimeout(
+        failed,
+        segment
+          ? Math.max(
+              60000,
+              (segment.bytes.byteLength /
+                Math.max(8192, this.budget.bytesPerSecond)) *
+                1000 +
+                30000,
+            )
+          : 10000,
+      );
       const message = (event: MessageEvent) => {
         try {
           const value = JSON.parse(String(event.data));
@@ -323,14 +362,18 @@ export class GuestUpload {
     });
   }
   private async retry(action: (socket: RTCDataChannel) => Promise<void>) {
-    const deadline = Date.now() + 55_000;
+    let deadline = Date.now() + 55_000;
     while (!this.closed) {
+      const waiting = Date.now();
+      await this.budget.consume(0);
+      deadline += Date.now() - waiting;
       try {
         await action(await this.connect());
         return;
       } catch (error) {
         this.socket?.close();
         this.socket = undefined;
+        if (this.budget.bytesPerSecond === 0) deadline = Date.now() + 55000;
         if (
           Date.now() >= deadline ||
           String(error).includes('Upload rejected:')
@@ -396,18 +439,13 @@ export class GuestUpload {
               socket.send(
                 JSON.stringify({ type: 'package', bytes: packet.length }),
               );
-              const deadline = Date.now() + 55_000;
               for (
                 let offset = 0;
                 offset < packet.length;
                 offset += RECORDING_CHUNK_SIZE
               ) {
                 if (socket.bufferedAmount > 256 * 1024) {
-                  if (
-                    this.closed ||
-                    socket.readyState !== 'open' ||
-                    Date.now() > deadline
-                  )
+                  if (this.closed || socket.readyState !== 'open')
                     throw new Error(
                       'Recording transfer interrupted; backup retained',
                     );
@@ -415,16 +453,14 @@ export class GuestUpload {
                 }
                 if (this.closed || socket.readyState !== 'open')
                   throw new Error('Recording transport disconnected');
-                socket.send(
-                  packet.subarray(offset, offset + RECORDING_CHUNK_SIZE),
+                const fragment = packet.subarray(
+                  offset,
+                  offset + RECORDING_CHUNK_SIZE,
                 );
-                if (
-                  this.courtesyDelay > 2 &&
-                  document.visibilityState !== 'hidden'
-                )
-                  await new Promise((resolve) =>
-                    setTimeout(resolve, this.courtesyDelay),
-                  );
+                await this.budget.consume(fragment.byteLength);
+                if (socket.readyState !== 'open')
+                  throw new Error('Recording transport disconnected');
+                socket.send(fragment);
               }
             },
             'ack',
@@ -473,6 +509,7 @@ export class GuestUpload {
   }
   async finish(takeId: string) {
     clearInterval(this.controlTimer);
+    this.budget.finishing();
     await this.flush();
     this.busy = true;
     try {
@@ -491,35 +528,169 @@ export class GuestUpload {
   close() {
     clearInterval(this.controlTimer);
     this.closed = true;
+    this.budget.close();
     this.hotPackages.clear();
     this.hotBytes = 0;
     if (this.busy || this.pending) this.socket?.close();
     this.socket = undefined;
   }
 }
-export async function downloadPendingPackages() {
-  const db = await database();
-  const rows = await new Promise<Pending[]>((resolve, reject) => {
-    const tx = db.transaction('packages', 'readonly'),
-      request = tx.objectStore('packages').getAll();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+
+function orderedPackageIds(ids: IDBValidKey[]) {
+  return ids.map(String).sort((a, b) => {
+    const splitA = a.lastIndexOf(':'),
+      splitB = b.lastIndexOf(':');
+    return (
+      a.slice(0, splitA).localeCompare(b.slice(0, splitB)) ||
+      Number(a.slice(splitA + 1)) - Number(b.slice(splitB + 1))
+    );
   });
-  if (!rows.length) return false;
-  const parts: BlobPart[] = [new TextEncoder().encode('OpenStudioPending1\n')];
-  for (const row of rows) {
-    const packet = encodePackage(row.segment),
-      length = new Uint8Array(4);
-    new DataView(length.buffer).setUint32(0, packet.length);
-    parts.push(length, packet);
+}
+let preparedBackup: File | undefined;
+export function canSharePreparedBackup() {
+  try {
+    return (
+      !!preparedBackup && !!navigator.canShare?.({ files: [preparedBackup] })
+    );
+  } catch {
+    return false;
   }
-  const url = URL.createObjectURL(
-    new Blob(parts, { type: 'application/octet-stream' }),
+}
+export function sharePreparedBackup() {
+  if (!preparedBackup || !canSharePreparedBackup())
+    return Promise.reject(
+      new Error('Use Download backup ZIP to save and share this recording'),
+    );
+  // Called directly from a tap, after export: mobile share requires fresh activation.
+  return navigator.share({
+    files: [preparedBackup],
+    title: 'Open Studio recording backup',
+  });
+}
+let exporting: Promise<boolean> | undefined;
+/** Read one package at a time. Export never deletes the durable browser backup. */
+export function downloadPendingPackages(
+  options: { automatic?: boolean } = {},
+): Promise<boolean> {
+  if (exporting) return exporting;
+  exporting = exportPending(options).finally(() => {
+    exporting = undefined;
+  });
+  return exporting;
+}
+async function exportPending(options: { automatic?: boolean }) {
+  const db = await database();
+  const ids = orderedPackageIds(
+    await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const request = db
+        .transaction('packages')
+        .objectStore('packages')
+        .getAllKeys();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    }),
   );
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = 'open-studio-pending.ospack';
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  if (!ids.length) return false;
+  preparedBackup = undefined;
+  const name = `open-studio-pending-${new Date().toISOString().replace(/[:.]/g, '-')}.zip`;
+  type Destination = {
+    createWritable(): Promise<{
+      write(bytes: Uint8Array<ArrayBuffer>): Promise<void>;
+      close(): Promise<void>;
+      abort(): Promise<void>;
+    }>;
+  };
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (options: unknown) => Promise<Destination>;
+    }
+  ).showSaveFilePicker;
+  let destination:
+    Awaited<ReturnType<Destination['createWritable']>> | undefined;
+  if (!options.automatic && picker) {
+    try {
+      destination = await (
+        await picker({
+          suggestedName: name,
+          types: [
+            {
+              description: 'Open Studio recording backup',
+              accept: { 'application/zip': ['.zip'] },
+            },
+          ],
+        })
+      ).createWritable();
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError')
+        throw error;
+      // Browsers without a usable file picker use their normal download path.
+    }
+  }
+  let count = 0;
+  async function* entries() {
+    for (const id of ids) {
+      // ACK cleanup may remove an item during export. Such items are already safe on host.
+      const row = await loadPending(id).catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          error.message === 'Pending recording package is missing'
+        )
+          return undefined;
+        throw error;
+      });
+      if (!row) continue;
+      yield {
+        name: `packages/${String(count++).padStart(12, '0')}.ospacket`,
+        bytes: encodePackage(row.segment),
+      };
+    }
+    yield {
+      name: 'manifest.json',
+      bytes: new TextEncoder().encode(
+        JSON.stringify({
+          format: 'OpenStudioPendingZip1',
+          packages: count,
+          createdAt: new Date().toISOString(),
+        }),
+      ),
+    };
+    yield {
+      name: 'recover-pending.py',
+      bytes: new TextEncoder().encode(recoveryScript),
+    };
+    yield {
+      name: 'RECOVERY.txt',
+      bytes: new TextEncoder().encode(
+        'Open Studio guest recording backup\n\nKeep this ZIP and send it to the host. It contains undelivered packages, not a complete standalone movie. Exporting does not delete the guest backup.\n\nHost: close Open Studio, extract recover-pending.py, then run with Python 3:\npython recover-pending.py BACKUP.zip --recordings "PATH_TO_RECORDINGS"\nFor a crashed take still marked recording, confirm the app is closed and add --interrupted. Then compile the recovered take using its existing compile-recording script or Open Studio. Existing packages are never overwritten.\n',
+      ),
+    };
+  }
+  try {
+    if (destination) {
+      await writeZip(entries(), (bytes) => destination!.write(bytes));
+      if (!count) {
+        await destination.abort();
+        return false;
+      }
+      await destination.close();
+    } else {
+      // Blob pieces avoid concatenating a multi-GB archive into one JS ArrayBuffer.
+      const pieces: Blob[] = [];
+      await writeZip(entries(), (bytes) => {
+        pieces.push(new Blob([bytes]));
+      });
+      if (!count) return false;
+      preparedBackup = new File(pieces, name, { type: 'application/zip' });
+      const url = URL.createObjectURL(preparedBackup);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = name;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+  } catch (error) {
+    await destination?.abort().catch(() => {});
+    throw error;
+  }
   return true;
 }

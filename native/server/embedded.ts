@@ -15,6 +15,7 @@ import {
 } from '../../packages/protocol/src/recording.ts';
 import type { Segment } from '../storage/store.ts';
 import {
+  JOIN_CONSENT,
   MAX_MESSAGE_BYTES,
   MAX_PARTICIPANTS,
   parseClient,
@@ -42,6 +43,8 @@ type Client = {
   ws: WebSocket;
   peer: Participant;
   authenticated: boolean;
+  joinedWithConsent?: boolean;
+  broadcastConsent?: boolean;
   mediaToken: string;
   resumeToken: string;
   lastPackageAt?: number;
@@ -140,7 +143,8 @@ export class EmbeddedServer {
   setObsActive(enabled: boolean) {
     this.obsActive = enabled;
     for (const client of this.clients)
-      client.peer.obsConsent = enabled && client.peer.role === 'host';
+      client.peer.obsConsent =
+        enabled && (client.peer.role === 'host' || !!client.broadcastConsent);
     this.broadcast();
   }
   private obsSources() {
@@ -495,6 +499,10 @@ export class EmbeddedServer {
               previous.close(4001, 'Session resumed');
           }
           c.authenticated = true;
+          if (!returning) {
+            c.joinedWithConsent = !!host || m.joinConsent === JOIN_CONSENT;
+            c.broadcastConsent = c.joinedWithConsent;
+          }
           c.peer = {
             ...c.peer,
             name: m.name,
@@ -502,12 +510,20 @@ export class EmbeddedServer {
             admitted: returning
               ? c.peer.admitted
               : !!host || (this.autoAdmit && !this.recording.active),
-            consent: returning ? c.peer.consent : !!host,
+            consent: returning ? c.peer.consent : !!c.joinedWithConsent,
             obsConsent: returning
               ? c.peer.obsConsent
-              : !!host && this.obsActive,
+              : !!c.broadcastConsent && this.obsActive,
           };
-          // A reconnect or new guest never inherits recording consent or recording.
+          if (
+            !host &&
+            !returning &&
+            this.autoAdmit &&
+            c.joinedWithConsent &&
+            this.recording.active
+          )
+            await this.admit(c);
+          // Joining guests never change the host's take. Resumes retain their own permissions.
           if (host && !returning)
             this.stopRecording('Host session was replaced', true);
           this.send(c, {
@@ -543,6 +559,7 @@ export class EmbeddedServer {
           return;
         }
         if (m.type === 'obs-consent') {
+          c.broadcastConsent = m.allow;
           c.peer.obsConsent = this.obsActive && m.allow;
           this.broadcast();
           return;
@@ -665,10 +682,29 @@ export class EmbeddedServer {
           if (m.allow && !target.peer.admitted) {
             await this.admit(target);
           }
-          if (!m.allow && wasExempt && this.recording.active) {
+          if (
+            !m.allow &&
+            wasExempt &&
+            this.recording.active &&
+            !target.joinedWithConsent
+          ) {
             target.peer.consent = false;
             target.peer.admitted = false;
             target.awaitingRecordingConsent = true;
+          }
+          if (
+            !m.allow &&
+            wasExempt &&
+            this.recording.active &&
+            target.joinedWithConsent &&
+            target.peer.admitted
+          ) {
+            await this.options.addParticipant?.({
+              id: target.peer.id,
+              name: target.peer.name,
+            });
+            this.expectedUploads.add(target.peer.id);
+            this.finishedUploads.delete(target.peer.id);
           }
           this.broadcast();
           return;

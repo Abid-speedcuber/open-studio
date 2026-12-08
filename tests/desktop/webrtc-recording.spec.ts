@@ -239,29 +239,6 @@ for (const blocked of [false, true])
           };
         });
         await guest.goto(invite);
-        // RNNoise correctly suppresses the browser's synthetic test tone; bypass it
-        // here so decoded-output assertions measure the transport, not denoising.
-        await guest
-          .getByRole('button', { name: 'Settings', exact: true })
-          .click();
-        await guest
-          .getByRole('button', { name: 'Voice & sound', exact: true })
-          .click();
-        await guest
-          .getByRole('checkbox', { name: 'Voice enhancement', exact: true })
-          .uncheck();
-        await guest
-          .getByRole('checkbox', { name: /Echo cancellation/ })
-          .uncheck();
-        await guest
-          .getByRole('button', { name: 'Close settings', exact: true })
-          .click();
-        await guest
-          .getByRole('button', { name: 'Enable microphone & camera' })
-          .click();
-        await expect(
-          guest.locator('.tile-label').getByText('Devices ready'),
-        ).toBeVisible({ timeout: 20000 });
         await guest
           .getByRole('button', { name: 'Join studio', exact: true })
           .click();
@@ -269,9 +246,9 @@ for (const blocked of [false, true])
         if (blocked) {
           for (const page of [host, guest]) {
             await expect(
-              page.getByText('Connection blocked · configure TURN', {
-                exact: true,
-              }),
+              page
+                .locator('article.tile .connection')
+                .filter({ hasText: 'Connection blocked · configure TURN' }),
             ).toBeVisible({ timeout: 20000 });
             const transport = await page.evaluate(
               () =>
@@ -331,11 +308,6 @@ for (const blocked of [false, true])
           expect(media.energy).toBeGreaterThan(0.005);
           expect(media.bright).toBe(true);
         }
-        const consent = guest.getByLabel(
-          'Allow the host to record my call audio and video',
-        );
-        await consent.click();
-        await expect(consent).toBeChecked();
         await expect(
           host.getByRole('button', { name: 'Start recording', exact: true }),
         ).toBeEnabled({ timeout: 15000 });

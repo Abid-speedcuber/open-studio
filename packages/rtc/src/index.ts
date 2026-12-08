@@ -9,6 +9,9 @@ export interface PeerStats {
   height?: number;
   fps?: number;
   route?: string;
+  availableOutgoingBitrate?: number;
+  outgoingBitrate?: number;
+  lossFraction?: number;
 }
 /** One serialized perfect-negotiation state machine per remote participant. */
 export class Peer {
@@ -22,6 +25,8 @@ export class Peer {
   private restarts = 0;
   private closed = false;
   private fullVideo?: boolean;
+  private previousAudio?: { received: number; lost: number };
+  private previousSent?: { bytes: number; at: number };
   constructor(
     readonly polite: boolean,
     stream: MediaStream,
@@ -209,7 +214,14 @@ export class Peer {
   async stats(): Promise<PeerStats> {
     const report = await this.pc.getStats(),
       out: PeerStats = {};
+    let sent = 0;
     report.forEach((s) => {
+      if (
+        s.type === 'outbound-rtp' &&
+        !s.isRemote &&
+        typeof s.bytesSent === 'number'
+      )
+        sent += s.bytesSent;
       if (
         s.type === 'candidate-pair' &&
         s.state === 'succeeded' &&
@@ -217,6 +229,11 @@ export class Peer {
       ) {
         if (typeof s.currentRoundTripTime === 'number')
           out.rttMs = s.currentRoundTripTime * 1000;
+        if (
+          typeof s.availableOutgoingBitrate === 'number' &&
+          s.availableOutgoingBitrate >= 0
+        )
+          out.availableOutgoingBitrate = s.availableOutgoingBitrate;
         const local = report.get(s.localCandidateId),
           remote = report.get(s.remoteCandidateId);
         if (local && remote)
@@ -226,6 +243,21 @@ export class Peer {
               : 'direct';
       }
       if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+        if (
+          typeof s.packetsReceived === 'number' &&
+          typeof s.packetsLost === 'number'
+        ) {
+          const current = { received: s.packetsReceived, lost: s.packetsLost };
+          if (this.previousAudio) {
+            const received = Math.max(
+              0,
+              current.received - this.previousAudio.received,
+            );
+            const lost = Math.max(0, current.lost - this.previousAudio.lost);
+            out.lossFraction = lost / Math.max(1, received + lost);
+          }
+          this.previousAudio = current;
+        }
         if (typeof s.packetsReceived === 'number')
           out.packetsReceived = s.packetsReceived;
         if (typeof s.jitter === 'number') out.jitterMs = s.jitter * 1000;
@@ -237,6 +269,12 @@ export class Peer {
         out.fps = s.framesPerSecond;
       }
     });
+    const now = performance.now();
+    if (this.previousSent && now > this.previousSent.at)
+      out.outgoingBitrate =
+        (Math.max(0, sent - this.previousSent.bytes) * 8000) /
+        (now - this.previousSent.at);
+    this.previousSent = { bytes: sent, at: now };
     return out;
   }
   close() {

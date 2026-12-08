@@ -34,7 +34,8 @@ export function validateSettings(value: unknown): HostSettings {
     !validIceConfig(value.iceConfig) ||
     typeof value.quotaGiB !== 'number' ||
     !Number.isFinite(value.quotaGiB) ||
-    value.quotaGiB < 0.01 ||
+    value.quotaGiB < 0 ||
+    (value.quotaGiB > 0 && value.quotaGiB < 0.01) ||
     value.quotaGiB > 10000
   )
     throw new Error('Invalid studio network or storage configuration');
@@ -56,6 +57,10 @@ export function validateSettings(value: unknown): HostSettings {
   )
     throw new Error('Relay-only mode requires a TURN server');
   return value as unknown as HostSettings;
+}
+/** Zero is the persisted, JSON-safe representation of unlimited storage. */
+export function recordingQuotaBytes(quotaGiB: number) {
+  return quotaGiB === 0 ? Infinity : quotaGiB * 1024 ** 3;
 }
 export function effectiveIceServers(settings: HostSettings) {
   const servers = [...settings.iceConfig.iceServers];

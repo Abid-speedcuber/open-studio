@@ -1,3 +1,4 @@
+import { joinStudioGuest } from '../guest-entry';
 import { test, expect, _electron as electron } from '@playwright/test';
 import {
   mkdtemp,
@@ -95,23 +96,13 @@ test('records continuous local sources, admits a device-free newcomer with conse
       };
     });
     await guest.goto(invite);
-    await guest.getByLabel('Display name').fill('Source guest');
-    await guest
-      .getByRole('button', { name: 'Enable microphone & camera' })
-      .click();
-    await expect(
-      guest.locator('.tile-label').getByText('Devices ready'),
-    ).toBeVisible({ timeout: 20000 });
-    await guest
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
+    await joinStudioGuest(guest, 'Source guest');
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
     await expect(
-      host.locator('.tile-label').getByText('connected', { exact: true }),
+      host
+        .locator('.tile-label')
+        .getByText('Connected · direct', { exact: true }),
     ).toBeVisible();
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
     await host
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
@@ -147,21 +138,11 @@ test('records continuous local sources, admits a device-free newcomer with conse
       .getByRole('button', { name: 'Join studio', exact: true })
       .click();
     await expect(
-      newcomer.getByRole('dialog', { name: 'Recording consent' }),
-    ).toBeVisible();
-    await expect(
       host.getByRole('button', { name: 'Admit', exact: true }),
-    ).toBeDisabled();
+    ).toBeEnabled();
     await expect(host.locator('header .recording-chip')).toContainText(
       'RECORDING',
     );
-    await newcomer.screenshot({
-      path: testInfo.outputPath('late-join-consent.png'),
-      fullPage: true,
-    });
-    await newcomer
-      .getByRole('button', { name: 'Accept recording & continue' })
-      .click();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
     await expect(
       newcomer.getByText('In studio', { exact: true }),

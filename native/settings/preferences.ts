@@ -41,12 +41,21 @@ export class PreferencesStore {
           ? { echoCancellation: true }
           : {}),
         callAudioDefaults: 1,
+        recordingStorageDefaults: 1,
         voice: parsed.preferences?.voice || {
           ...defaultVoice,
           denoise:
             parsed.preferences?.noiseSuppression === false ? 'off' : 'browser',
         },
-        host: { ...defaultPreferences.host, ...parsed.preferences?.host },
+        host: {
+          ...defaultPreferences.host,
+          ...parsed.preferences?.host,
+          // Replace the former 50 GiB default once. Other saved budgets remain.
+          ...(parsed.preferences?.recordingStorageDefaults === undefined &&
+          parsed.preferences?.host?.quotaGiB === 50
+            ? { quotaGiB: 0 }
+            : {}),
+        },
       });
       for (const tool of ['ngrok', 'ffmpeg'] as const)
         if (

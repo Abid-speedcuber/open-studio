@@ -1,3 +1,4 @@
+import { joinStudioGuest } from '../guest-entry';
 import {
   test,
   expect,
@@ -9,6 +10,15 @@ import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 function trackConnections() {
+  const Socket = window.WebSocket;
+  window.WebSocket = class extends Socket {
+    constructor(url: string | URL, protocols?: string | string[]) {
+      super(url, protocols);
+      if (String(url).endsWith('/socket'))
+        (window as unknown as { obsGuestSignal: WebSocket }).obsGuestSignal =
+          this;
+    }
+  };
   const Original = window.RTCPeerConnection;
   const connections: RTCPeerConnection[] = [];
   (
@@ -162,28 +172,14 @@ test('OBS solo/group output is separate from participants, respects permission a
       .inputValue();
     const guest = await guests.newPage();
     await guest.goto(invitation);
-    await guest.getByLabel('Display name').fill('Guest');
-    await guest.getByRole('button', { name: 'Settings', exact: true }).click();
-    await guest
-      .getByRole('button', { name: 'Voice & sound', exact: true })
-      .click();
-    await guest
-      .getByRole('checkbox', { name: 'Voice enhancement', exact: true })
-      .uncheck();
-    await guest
-      .getByRole('button', { name: 'Close settings', exact: true })
-      .click();
-
-    await guest
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
+    await joinStudioGuest(guest, 'Guest', 'Join without mic');
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
     await expect(
       guest.getByRole('button', { name: 'Enable microphone', exact: true }),
     ).toHaveClass(/off/);
     await expect(
-      guest.getByRole('button', { name: 'Enable camera', exact: true }),
-    ).toHaveClass(/off/);
+      guest.getByRole('button', { name: 'Turn camera off', exact: true }),
+    ).not.toHaveClass(/off/);
     await guest
       .getByRole('button', { name: 'Participants', exact: true })
       .click();
@@ -199,9 +195,6 @@ test('OBS solo/group output is separate from participants, respects permission a
     await expect(
       guest.getByRole('button', { name: 'Mute microphone', exact: true }),
     ).not.toHaveClass(/off/);
-    await guest
-      .getByRole('button', { name: 'Enable camera', exact: true })
-      .click();
     await expect(
       guest.getByRole('button', { name: 'Turn camera off', exact: true }),
     ).not.toHaveClass(/off/);
@@ -215,22 +208,15 @@ test('OBS solo/group output is separate from participants, respects permission a
     await expect(
       guest.getByText('OBS output is enabled', { exact: true }),
     ).toBeVisible();
-    await expect(
-      guest.getByLabel('Allow my live audio and video in OBS', { exact: true }),
-    ).not.toBeChecked();
     await host
       .getByRole('button', { name: 'OBS director', exact: true })
       .click();
-    await expect(director.getByLabel('Guest solo view URL')).toHaveCount(0);
     const groupUrl = await director
       .getByLabel('OBS group scene URL')
       .inputValue();
     const group = await viewers.newPage();
     await group.goto(groupUrl);
-    await ready(group, 1);
-    await guest
-      .getByLabel('Allow my live audio and video in OBS', { exact: true })
-      .click();
+    await ready(group, 2);
     await expect(director.getByLabel('Guest solo view URL')).toBeVisible();
     const soloUrl = await director
       .getByLabel('Guest solo view URL')
@@ -386,9 +372,6 @@ test('OBS solo/group output is separate from participants, respects permission a
       .toBe(true);
     await ready(solo, 1);
     await ready(group, 2);
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
     ).toBeEnabled();
@@ -398,9 +381,12 @@ test('OBS solo/group output is separate from participants, respects permission a
     await expect(
       guest.getByText('Recording locally · uploading to host', { exact: true }),
     ).toBeVisible();
-    await guest
-      .getByLabel('Allow my live audio and video in OBS', { exact: true })
-      .click();
+    await guest.evaluate(() => {
+      // Native signaling policy still honors an explicit legacy permission withdrawal.
+      const socket = (window as unknown as { obsGuestSignal: WebSocket })
+        .obsGuestSignal;
+      socket.send(JSON.stringify({ v: 1, type: 'obs-consent', allow: false }));
+    });
     await expect(
       solo.getByText('OBS link expired or permission withdrawn', {
         exact: true,

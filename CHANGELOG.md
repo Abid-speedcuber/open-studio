@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0
+
+- Calls and source-recording packages use encrypted WebRTC, directly or through a host-configured TURN relay. Ngrok serves invitations and room coordination; bulk media never falls back to the tunnel.
+- Added reliable recording data channels with durable host acknowledgements, bounded fragments, backpressure and deduplication across reconnects. Upload pacing adapts to call quality while keeping healthy connections caught up.
+- Simplified guest entry to three join choices with recording/livestream disclosure and session permission granted at entry. Recording exclusion remains host-controlled, and guest actions cannot stop the host’s take.
+- Added configurable 1.5 GB guest backups, automatically reduced using browser storage estimates to reserve export space and a storage cushion. Unsent packages can be downloaded as ZIP, shared on supported phones and recovered with the included Python helper without replacing originals.
+- Removed default session and participant recording-size caps. Optional budgets remain; hitting a participant budget no longer fails other tracks.
+- Kept device changes independent of upload backlogs and prevented unrelated peer errors from finalizing an armed host take.
+- Clarified OBS monitoring setup to prevent duplicate audio and delayed self-monitoring.
+- Added browser, storage-safety, ZIP recovery and call-priority checks to CI. Windows setup and Linux Debian, Fedora, Arch, AppImage and portable packages are built in GitHub Actions.
+
 <!-- marjuk06 start -->
 
 ## 0.9.1

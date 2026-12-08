@@ -1,8 +1,9 @@
+import { joinStudioGuest } from '../guest-entry';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-test('confirms exit, notifies admission/consent, preserves reconnect identity and local listening choices', async ({
+test('confirms exit, notifies admission, preserves reconnect identity and local listening choices', async ({
   browser,
 }, testInfo) => {
   test.setTimeout(120000);
@@ -67,22 +68,10 @@ test('confirms exit, notifies admission/consent, preserves reconnect identity an
       };
     });
     await guest.goto(invite);
-    await guest.getByLabel('Display name').fill('Returning guest');
-    await guest
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
+    await joinStudioGuest(guest, 'Returning guest');
     await expect(
       host.getByText('1 waiting to join', { exact: true }),
     ).toBeVisible();
-    await host
-      .getByRole('button', { name: 'Request recording consent', exact: true })
-      .click();
-    await expect(
-      guest.getByRole('dialog', { name: 'Recording consent' }),
-    ).toBeVisible();
-    await guest
-      .getByRole('button', { name: 'Accept recording & continue' })
-      .click();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
     await expect(guest.getByText('In studio', { exact: true })).toBeVisible();
     await host.getByRole('button', { name: 'Lock room', exact: true }).click();
@@ -125,8 +114,11 @@ test('confirms exit, notifies admission/consent, preserves reconnect identity an
     expect(identities[1]).toBe(identities[0]);
     await expect(guest.getByText('In studio', { exact: true })).toBeVisible();
     await expect(
-      guest.getByLabel('Allow the host to record my call audio and video'),
-    ).toBeChecked();
+      guest.getByText(
+        'Joining authorizes recording and livestreaming during this session.',
+        { exact: true },
+      ),
+    ).toBeVisible();
     await expect(
       host.getByRole('button', { name: 'Admit', exact: true }),
     ).toHaveCount(0);
@@ -144,10 +136,7 @@ test('confirms exit, notifies admission/consent, preserves reconnect identity an
     await host.getByLabel('Auto-admit guests', { exact: true }).check();
     const late = await context.newPage();
     await late.goto(invite);
-    await late.getByLabel('Display name').fill('Auto guest');
-    await late
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
+    await joinStudioGuest(late, 'Auto guest');
     await expect(late.getByText('In studio', { exact: true })).toBeVisible();
     await expect(
       host.getByRole('button', { name: 'Admit', exact: true }),

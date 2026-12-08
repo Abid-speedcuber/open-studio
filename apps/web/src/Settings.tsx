@@ -1,3 +1,13 @@
+import {
+  DEFAULT_GUEST_BACKUP_GB,
+  validGuestBackupGB,
+  guestBackupStorageStatus,
+  refreshGuestBackupStorage,
+} from '../../../packages/recording/src/backup-settings';
+import {
+  downloadPendingPackages,
+  pendingPackageSummary,
+} from '../../../packages/recording/src/upload';
 import { useConfirmation } from './confirm';
 import { defaultVideo } from '../../../packages/recording/src/quality';
 import {
@@ -76,6 +86,7 @@ export function Settings({
   const [tab, setTab] = useState('devices');
   const [error, setError] = useState('');
   const [save, setSave] = useState('');
+  const [backupStorage, setBackupStorage] = useState(guestBackupStorageStatus);
   const [recoveries, setRecoveries] = useState<NativeRecovery[]>([]);
   const desktop = window.studioDesktop;
   useEffect(() => {
@@ -110,9 +121,25 @@ export function Settings({
       setError(String(e));
     }
   }
+  useEffect(() => {
+    if (!open || tab !== 'backups') return;
+    let live = true;
+    const refresh = async () => {
+      const pending = await pendingPackageSummary();
+      await refreshGuestBackupStorage(pending.bytes, true);
+      if (live) setBackupStorage(guestBackupStorageStatus());
+    };
+    void refresh().catch(() => {});
+    const timer = setInterval(() => void refresh().catch(() => {}), 5000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [open, tab, preferences.guestBackupGB]);
   const nav: [string, string, ReactNode][] = [
     ['devices', 'Devices', <SlidersHorizontal size={17} />],
     ['voice', 'Voice & sound', <AudioLines size={17} />],
+    ['backups', 'Guest backups', <HardDrive size={17} />],
     ...(desktop
       ? ([
           ['connection', 'Connection', <Globe size={17} />],
@@ -615,6 +642,62 @@ export function Settings({
               </details>
             </>
           )}
+          {tab === 'backups' && (
+            <>
+              <h3>Guest recording backups</h3>
+              <label>
+                Guest backup allowance (GB)
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.1"
+                  defaultValue={
+                    preferences.guestBackupGB ?? DEFAULT_GUEST_BACKUP_GB
+                  }
+                  onBlur={(event) => {
+                    const value = Number(event.target.value);
+                    if (validGuestBackupGB(value))
+                      void update({ guestBackupGB: value });
+                    else setError('Enter an allowance of at least 0.01 GB');
+                  }}
+                />
+              </label>
+              <p className="hint">
+                Usable backup limit:{' '}
+                {(backupStorage.limitBytes / 1e9).toFixed(2)} GB. We reduce your
+                requested allowance to leave room for a ZIP copy and at least
+                256 MiB of reserve within the browser’s storage estimate. If no
+                estimate is available, we use a conservative 128 MiB cap.
+                Browsers do not reliably report device-wide free space. Existing
+                backups are never deleted to make room; capture stops safely if
+                another package cannot be saved.
+              </p>
+              <p className="hint">
+                After a recording or connection failure, the app attempts a ZIP
+                download. If your browser blocks it, download manually here.
+                Send the original ZIP to the host; it includes recovery
+                instructions. Exporting keeps the browser backup.
+              </p>
+              <p className="hint">
+                On phones, keep the studio in the foreground while recording or
+                preparing a ZIP. After export, use Share exported ZIP where
+                supported, or share it from Files/Downloads. Uploads keep
+                running while the call is healthy and back off when call quality
+                deteriorates.
+              </p>
+              <button
+                onClick={() =>
+                  void downloadPendingPackages()
+                    .then((found) => {
+                      if (!found) setSave('No pending packages');
+                    })
+                    .catch((error) => setError(String(error)))
+                }
+              >
+                Download backup ZIP
+              </button>
+            </>
+          )}
           {tab === 'recording' && (
             <>
               <h3>Recording</h3>
@@ -638,23 +721,46 @@ export function Settings({
                 {(availableBytes / 1024 ** 3).toFixed(1)} GiB available · 256
                 MiB disk reserve
               </p>
-              <label>
-                Session storage budget (GiB)
+              <label className="switch-row">
+                Unlimited recording storage
                 <input
-                  type="number"
-                  min="0.01"
-                  max="10000"
-                  value={preferences.host.quotaGiB}
-                  onChange={(e) =>
-                    update({
+                  type="checkbox"
+                  checked={preferences.host.quotaGiB === 0}
+                  onChange={(event) =>
+                    void update({
                       host: {
                         ...preferences.host,
-                        quotaGiB: Number(e.target.value),
+                        quotaGiB: event.target.checked ? 0 : 50,
                       },
                     })
                   }
                 />
               </label>
+              {preferences.host.quotaGiB !== 0 && (
+                <label>
+                  Session storage budget (GiB)
+                  <input
+                    type="number"
+                    min="0.01"
+                    max="10000"
+                    step="0.01"
+                    value={preferences.host.quotaGiB}
+                    onChange={(event) =>
+                      void update({
+                        host: {
+                          ...preferences.host,
+                          quotaGiB: Number(event.target.value),
+                        },
+                      })
+                    }
+                  />
+                </label>
+              )}
+              <p className="hint">
+                {preferences.host.quotaGiB === 0
+                  ? 'No session or participant size limit. The 256 MiB disk reserve still applies.'
+                  : 'Each participant can use up to half the session budget. Changes apply to the next studio.'}
+              </p>
               <label>
                 Video export format
                 <select

@@ -6,6 +6,7 @@ import { SourceCapture } from '../../../packages/recording/src/source';
 import { GuestUpload } from '../../../packages/recording/src/upload';
 import {
   parseServer,
+  JOIN_CONSENT,
   type ClientMessage,
   type Participant,
   type RecordingState,
@@ -47,6 +48,7 @@ export interface View {
   consentReminder?: number;
   activity?: string[];
   pendingPackages?: number;
+  backupReady?: number;
 }
 export class Session {
   private socket?: WebSocket;
@@ -62,6 +64,7 @@ export class Session {
   private captureFloor = 0;
   private recordingAt = performance.now();
   private sourceTake = '';
+  private backupSuggested = false;
   private finishedTakes = new Set<string>();
   private sourceWork: Promise<void> = Promise.resolve();
   private recordings = new Map<
@@ -142,6 +145,7 @@ export class Session {
         type: 'auth',
         token: this.access.token,
         name: this.name,
+        ...(this.access.role === 'guest' ? { joinConsent: JOIN_CONSENT } : {}),
         ...(this.resumeToken ? { resume: this.resumeToken } : {}),
       });
     ws.onmessage = (e) => {
@@ -254,6 +258,12 @@ export class Session {
       );
     };
   }
+  private suggestBackup() {
+    if (this.stopped || this.backupSuggested) return;
+    this.backupSuggested = true;
+    this.view.backupReady = (this.view.backupReady || 0) + 1;
+    this.emit();
+  }
   private log(message: string) {
     this.activity = [
       ...this.activity,
@@ -327,11 +337,13 @@ export class Session {
           } catch (error) {
             this.fail(error);
           }
+          if (this.view.status === 'Disconnected') this.suggestBackup();
           if (this.upload) {
             try {
               await this.upload.finish(this.sourceTake);
             } catch (error) {
               this.fail(error);
+              this.suggestBackup();
             } finally {
               this.upload.close();
               this.upload = undefined;
@@ -400,6 +412,7 @@ export class Session {
               (error) => this.source?.abort(error),
             );
           this.upload = upload;
+          this.backupSuggested = false;
           const source = new SourceCapture(
             recording.takeId,
             this.self,
@@ -421,6 +434,16 @@ export class Session {
                 allow: false,
                 cause: 'capture-error',
               });
+              // Wait for final encoder events and durable staging before exporting.
+              void source
+                .stop()
+                .catch(() => {})
+                .then(() => {
+                  this.view.recordingUpload =
+                    'Recording interrupted · unsent packages retained';
+                  this.suggestBackup();
+                  this.emit();
+                });
             },
             this.video,
           );
@@ -457,14 +480,12 @@ export class Session {
         } catch (error) {
           this.fail(error);
         }
-      if (this.upload)
-        try {
-          await this.upload.flush();
-        } catch (error) {
-          this.fail(error);
-          this.upload.close();
-          this.upload = undefined;
-        }
+      // Device changes wait only for durable local staging, not a network backlog.
+      // The same uploader preserves package ordering across capture epochs.
+      if (this.upload?.failed) {
+        this.upload.close();
+        this.upload = undefined;
+      }
     });
     this.sourceWork = task.catch((error) => this.fail(error));
     await task;
@@ -642,14 +663,42 @@ export class Session {
       } catch {
         /* A closed peer has no stats. */
       }
-    this.upload?.setCallPressure(
-      Math.max(
-        0,
-        ...[...this.peers.values()].map(
-          ({ remote }) => remote.stats?.rttMs || 0,
-        ),
+    const calls = [...this.peers.values()];
+    const capacities = calls
+      .map(({ remote }) => remote.stats?.availableOutgoingBitrate)
+      .filter((value): value is number => value !== undefined);
+    this.upload?.setCallPressure({
+      connected: calls.some(
+        ({ peer }) => peer.pc.connectionState === 'connected',
       ),
-    );
+      rttMs: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.rttMs || 0),
+      ),
+      jitterMs: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.jitterMs || 0),
+      ),
+      lossFraction: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.lossFraction || 0),
+      ),
+      availableBitrate: capacities.length ? Math.min(...capacities) : undefined,
+      callBitrate: calls.reduce(
+        (total, { remote }) =>
+          total + (remote.stats?.outgoingBitrate ?? 800000),
+        0,
+      ),
+    });
+    if (
+      this.source &&
+      this.upload &&
+      !this.backupSuggested &&
+      !this.view.recordingIssue
+    )
+      this.view.recordingUpload = this.upload.transferPaused
+        ? 'Recording locally · call prioritized · packages saved on this device'
+        : 'Recording locally · uploading to host';
     if (!this.stopped) this.emit();
   }
   obsStreams(includeUnconsented = false) {

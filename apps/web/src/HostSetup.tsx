@@ -62,18 +62,31 @@ export function HostSetup({
           ? ` · ${(availableBytes / 1024 ** 3).toFixed(1)} GiB available`
           : ''}
       </p>
-      <label>
-        Session storage budget (GiB)
+      <label className="switch-row">
+        Unlimited recording storage
         <input
-          type="number"
-          min="0.01"
-          max="10000"
-          value={settings.quotaGiB}
-          onChange={(e) =>
-            onChange({ ...settings, quotaGiB: Number(e.target.value) })
+          type="checkbox"
+          checked={settings.quotaGiB === 0}
+          onChange={(event) =>
+            onChange({ ...settings, quotaGiB: event.target.checked ? 0 : 50 })
           }
         />
       </label>
+      {settings.quotaGiB !== 0 && (
+        <label>
+          Session storage budget (GiB)
+          <input
+            type="number"
+            min="0.01"
+            max="10000"
+            step="0.01"
+            value={settings.quotaGiB}
+            onChange={(event) =>
+              onChange({ ...settings, quotaGiB: Number(event.target.value) })
+            }
+          />
+        </label>
+      )}
       <h3>Network setup</h3>
       <label>
         Connection method

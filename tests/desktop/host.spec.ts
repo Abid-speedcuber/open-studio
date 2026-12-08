@@ -1,3 +1,4 @@
+import { joinStudioGuest } from '../guest-entry';
 import { test, expect, _electron as electron } from '@playwright/test';
 import {
   mkdtemp,
@@ -160,42 +161,21 @@ test('native host serves a browser guest and persists recoverable continuous con
       'undefined',
     );
     expect((await guest.request.post(endpoint + '/native')).status()).toBe(405);
-    await guest.getByLabel('Display name').fill('Browser guest');
-    await guest
-      .getByRole('button', { name: 'Enable microphone & camera' })
-      .click();
-    await expect(
-      guest.locator('.tile-label').getByText('Devices ready'),
-    ).toBeVisible({ timeout: 20000 });
-    await guest.getByRole('button', { name: 'Settings', exact: true }).click();
-    await guest
-      .getByRole('button', { name: 'Voice & sound', exact: true })
-      .click();
-    await expect(guest.locator('.voice-status')).toContainText('RNNoise');
-    await guest.getByRole('button', { name: 'Done', exact: true }).click();
-    await expect(guest.getByRole('dialog')).not.toBeVisible();
-    await guest
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
+    await joinStudioGuest(guest, 'Browser guest');
     await expect(
       guest.getByText('Waiting for host admission', { exact: true }),
     ).toBeVisible();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
     await expect(
-      host.locator('.tile-label').getByText('connected', { exact: true }),
+      host
+        .locator('.tile-label')
+        .getByText('Connected · direct', { exact: true }),
     ).toBeVisible();
     await expect(
-      guest.locator('.tile-label').getByText('connected', { exact: true }),
+      guest
+        .locator('.tile-label')
+        .getByText('Connected · direct', { exact: true }),
     ).toBeVisible();
-    await expect(
-      host.getByRole('button', { name: 'Start recording', exact: true }),
-    ).toBeDisabled();
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .click();
-    await expect(
-      guest.getByLabel('Allow the host to record my call audio and video'),
-    ).toBeChecked();
     await host
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
@@ -344,34 +324,23 @@ test('native host serves a browser guest and persists recoverable continuous con
       'RECORDING · RETAINED BY HOST',
     );
     await guest
-      .getByLabel('Allow the host to record my call audio and video')
+      .getByRole('button', { name: 'Request recording exclusion', exact: true })
       .click();
-    await expect(host.getByText('Take saved', { exact: true })).toBeVisible();
-    expect(
-      await guest
-        .locator('.tile video')
-        .first()
-        .evaluate((v: HTMLVideoElement) =>
-          (v.srcObject as MediaStream).getTracks().every((t) => !t.enabled),
-        ),
-    ).toBe(true);
-
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
-    await guest
-      .getByRole('button', { name: 'Unmute microphone', exact: true })
-      .click();
-    await host
-      .getByRole('button', { name: 'Start recording', exact: true })
-      .click();
-    await expect(guest.locator('header .recording-chip')).toBeVisible();
+    await expect(host.locator('header .recording-chip')).toContainText(
+      'RECORDING',
+    );
     // An intentional short capture interval before simulating hardware track termination.
     await host.waitForTimeout(1200);
     await microphoneControl.evaluate((control) => {
       control.track!.stop();
       control.track!.dispatchEvent(new Event('ended'));
     });
+    await expect(host.locator('header .recording-chip')).toContainText(
+      'RECORDING',
+    );
+    await host
+      .getByRole('button', { name: 'Stop recording', exact: true })
+      .click();
     await expect(
       host.getByText('Take incomplete · saved packages preserved', {
         exact: true,
@@ -379,7 +348,7 @@ test('native host serves a browser guest and persists recoverable continuous con
     ).toBeVisible();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
-    ).toBeDisabled();
+    ).toBeEnabled();
     const interrupted = (
       await host.evaluate(() => window.studioDesktop!.recover())
     ).find((take) => take.state === 'error');

@@ -91,18 +91,9 @@ test('stages ahead of ACKs and safely changes destination while a take is active
     });
     await guest.goto(invite);
     await guest
-      .getByRole('button', { name: 'Enable microphone & camera' })
-      .click();
-    await expect(
-      guest.locator('.tile-label').getByText('Devices ready'),
-    ).toBeVisible({ timeout: 20000 });
-    await guest
       .getByRole('button', { name: 'Join studio', exact: true })
       .click();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
     ).toBeEnabled({ timeout: 15000 });
@@ -348,13 +339,13 @@ test('stages ahead of ACKs and safely changes destination while a take is active
       .getByRole('dialog', { name: 'Leave with pending uploads?' })
       .getByRole('button', { name: 'Download backup and leave', exact: true })
       .click();
-    await (await download).saveAs(join(root, 'retained.ospack'));
+    await (await download).saveAs(join(root, 'retained.zip'));
     await expect(leave).not.toBeVisible();
     guest.once('dialog', (dialog) => void dialog.accept());
     await guest.reload();
     await expect(
       guest.getByRole('button', {
-        name: 'Download recording backup',
+        name: 'Download backup ZIP',
         exact: true,
       }),
     ).toBeVisible();

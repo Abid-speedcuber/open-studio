@@ -1,3 +1,9 @@
+import {
+  guestBackupGB,
+  configureGuestBackupGB,
+  DEFAULT_GUEST_BACKUP_GB,
+  guestBackupLimitBytes,
+} from '../../../packages/recording/src/backup-settings';
 import { useMediaState } from './mediaState';
 import { ObsMode } from './ObsMode';
 import { ObsView } from './ObsView';
@@ -50,9 +56,11 @@ import {
 } from '../../../packages/platform/src/preferences';
 import type { CompileStatus } from '../../../packages/platform/src/index';
 import type { IncomingRecorder } from '../../../packages/recording/src/incoming';
-import { Tile, IconButton, RecordingConsent, ConfirmLeave } from './ui';
+import { Tile, IconButton, ConfirmLeave } from './ui';
 import {
   downloadPendingPackages,
+  canSharePreparedBackup,
+  sharePreparedBackup,
   pendingPackageSummary,
 } from '../../../packages/recording/src/upload';
 import { Settings } from './Settings';
@@ -73,10 +81,13 @@ const clock = (ms: number) =>
 function App() {
   const { ask, confirmation } = useConfirmation();
   const [backups, setBackups] = useState({ count: 0, bytes: 0 });
+  const [backupExporting, setBackupExporting] = useState(false);
+  const [backupShareable, setBackupShareable] = useState(false);
   const desktop = window.studioDesktop;
-  const [preferences, setPreferences] = useState<Preferences>(
-    structuredClone(defaultPreferences),
-  );
+  const [preferences, setPreferences] = useState<Preferences>(() => ({
+    ...structuredClone(defaultPreferences),
+    guestBackupGB: guestBackupGB(),
+  }));
   const [fallbackName] = useState(
     () => 'guest_' + crypto.randomUUID().replaceAll('-', '').slice(0, 6),
   );
@@ -101,7 +112,6 @@ function App() {
   const [leaveBusy, setLeaveBusy] = useState(false);
   const [leaveError, setLeaveError] = useState('');
   const [deafened, setDeafened] = useState(false);
-  const [dismissedReminder, setDismissedReminder] = useState(0);
   const [reminderCooling, setReminderCooling] = useState(false);
   const [talking, setTalking] = useState(false);
   const knownPeers = useRef(new Map<string, string>());
@@ -122,12 +132,6 @@ function App() {
   const [view, setView] = useState<View>(emptyView);
   const [muted, setMuted] = useState(false);
   const effectiveMuted = muted || (!!preferences.pushToTalk && !talking);
-  const consentPrompt =
-    !!view.consentReminder && view.consentReminder !== dismissedReminder;
-  function dismissReminder() {
-    setDismissedReminder(view.consentReminder || 0);
-  }
-
   const [cameraOff, setCameraOff] = useState(false);
   const media = useMediaState(stream);
   const microphoneAvailable = media.hasAudio && !voiceStatus?.inputEnded;
@@ -158,6 +162,46 @@ function App() {
   const [sharing, setSharing] = useState<MediaStream>();
   const sharingRef = useRef<MediaStream | undefined>(undefined);
   const [notice, setNotice] = useState('');
+  const exportGuestBackup = useCallback(async (automatic = false) => {
+    setBackupExporting(true);
+    try {
+      const found = await downloadPendingPackages({ automatic });
+      if (found)
+        setNotice(
+          'Backup ZIP prepared. Check your downloads and send it to the host. Browser backups are retained.',
+        );
+      else if (!automatic)
+        setNotice('No pending recording packages on this device.');
+      return found;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError')
+        return false;
+      setError(
+        'Could not export backup ZIP. Packages remain on this device. ' +
+          String(error),
+      );
+      return false;
+    } finally {
+      setBackupExporting(false);
+      setBackupShareable(canSharePreparedBackup());
+    }
+  }, []);
+  function shareGuestBackup() {
+    void sharePreparedBackup().catch((error) => {
+      if (!(error instanceof DOMException && error.name === 'AbortError'))
+        setError(String(error));
+    });
+  }
+  useEffect(() => {
+    configureGuestBackupGB(
+      preferences.guestBackupGB ?? DEFAULT_GUEST_BACKUP_GB,
+    );
+  }, [preferences.guestBackupGB]);
+  useEffect(() => {
+    if (!view.backupReady) return;
+    const timer = setTimeout(() => void exportGuestBackup(true), 0);
+    return () => clearTimeout(timer);
+  }, [view.backupReady, exportGuestBackup]);
   const compile = useCallback(
     async (id: string) => {
       if (!desktop) return;
@@ -282,9 +326,12 @@ function App() {
     [],
   );
   useEffect(() => {
-    if (view.error && recordRef.current?.state === 'armed')
-      void recordRef.current.stop().catch((error) => setError(String(error)));
-  }, [view.error]);
+    // A guest/peer connection error must never finalize the host's armed take.
+    if (view.recording?.interrupted && recordRef.current?.state === 'armed')
+      void recordRef.current
+        .stop(view.recording.stopReason)
+        .catch((error) => setError(String(error)));
+  }, [view.recording?.interrupted, view.recording?.stopReason]);
   const taking = [
     'Starting',
     'Recording local tracks',
@@ -581,7 +628,9 @@ function App() {
       await recordRef.current?.beginCaptureChange();
     else await session?.beginCaptureChange();
   }
-  async function preview(kind: 'audio' | 'video' | 'both' = 'both') {
+  async function preview(
+    kind: 'audio' | 'video' | 'both' = preferences.audioOnly ? 'audio' : 'both',
+  ) {
     if (!(await allowCaptureChange('Change capture devices?'))) return;
     const version = ++captureVersion.current;
     setBusy(true);
@@ -590,8 +639,7 @@ function App() {
       microphone: MicrophoneEngine | undefined,
       captureContext: AudioContext | undefined;
     const wantAudio = kind !== 'video',
-      wantVideo =
-        kind === 'video' || (kind === 'both' && !preferences.audioOnly);
+      wantVideo = kind !== 'audio';
     try {
       if (!navigator.mediaDevices?.getUserMedia)
         throw new Error('Trusted HTTPS is required to enable devices.');
@@ -694,11 +742,13 @@ function App() {
       setStream(next);
       if (wantVideo) setCameraOff(false);
       setDevices(await navigator.mediaDevices.enumerateDevices());
+      return true;
     } catch (e) {
       await microphone?.close();
       if (!microphone && captureContext) await captureContext.close();
       input?.getTracks().forEach((t) => t.stop());
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       await resumeCapture().catch((error) => setError(String(error)));
       setBusy(false);
@@ -726,9 +776,32 @@ function App() {
     }
     return false;
   }
+  async function joinGuest(kind: 'audio' | 'video' | 'both') {
+    if (busy || entering) return;
+    setEntering(true);
+    resumeListening();
+    try {
+      await microphoneRef.current?.close();
+      microphoneRef.current = undefined;
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = undefined;
+      setStream(undefined);
+      setRawAudio(undefined);
+      setVoiceStatus(undefined);
+      const enabled = await preview(kind);
+      await enter();
+      if (!enabled)
+        setNotice('Devices unavailable. You can enable them after joining.');
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(false);
+      setEntering(false);
+    }
+  }
   async function enter() {
     resumeListening();
-    const local = stream || new MediaStream();
+    const local = streamRef.current || new MediaStream();
     const name = preferences.name.trim() || fallbackName;
     if (!stream) {
       streamRef.current = local;
@@ -973,7 +1046,6 @@ function App() {
       setTalking(false);
       pttHeld.current = false;
       setLeaveOpen(false);
-      dismissReminder();
       knownPeers.current.clear();
       setView(emptyView);
       recordRef.current = undefined;
@@ -982,6 +1054,7 @@ function App() {
     } catch (e) {
       setError(String(e));
       setLeaveError(String(e));
+      if (session?.access.role === 'guest') void exportGuestBackup(true);
     } finally {
       setLeaveBusy(false);
     }
@@ -1089,6 +1162,58 @@ function App() {
         : stream,
     [sharing, stream],
   );
+  if (invitation && !session)
+    return (
+      <main className="guest-entry">
+        <div className="guest-entry-card" aria-busy={entering}>
+          <div className="guest-entry-actions">
+            <button
+              className="primary"
+              disabled={!hydrated || busy || entering}
+              onClick={() => void joinGuest('both')}
+            >
+              <ArrowUpRight size={20} /> Join studio
+            </button>
+            <button
+              disabled={!hydrated || busy || entering}
+              onClick={() => void joinGuest('video')}
+            >
+              <MicOff size={20} /> Join without mic
+            </button>
+            <button
+              disabled={!hydrated || busy || entering}
+              onClick={() => void joinGuest('audio')}
+            >
+              <VideoOff size={20} /> Join without camera
+            </button>
+          </div>
+          <p>
+            By choosing a join option, you agree that the host may record and
+            livestream your audio and video during this studio session. You can
+            ask the host to exclude you from recording, or leave at any time.
+          </p>
+          {backups.count > 0 && (
+            <div className="compile-strip" role="status">
+              {backups.count} unsent packages saved on this device.
+              <button
+                disabled={backupExporting}
+                onClick={() => void exportGuestBackup()}
+              >
+                {backupExporting ? 'Preparing ZIP…' : 'Download backup ZIP'}
+              </button>
+              {backupShareable && (
+                <button onClick={shareGuestBackup}>Share exported ZIP</button>
+              )}
+            </div>
+          )}
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+        </div>
+      </main>
+    );
   return (
     <main
       className={`studio-app ${session?.access.role === 'guest' ? 'guest-meeting' : ''} ${invitation && !session ? 'guest-prejoin' : ''} ${participantsOpen ? 'participants-open' : ''}`}
@@ -1097,17 +1222,17 @@ function App() {
       {backups.count > 0 && (
         <div className="compile-strip" role="status">
           {backups.count} recording packages pending on this device ·{' '}
-          {(backups.bytes / 1024 ** 2).toFixed(1)} MiB of 128 MiB. Keep this
-          page open until saved on host.
+          {(backups.bytes / 1e9).toFixed(2)} GB of{' '}
+          {(guestBackupLimitBytes() / 1e9).toFixed(2)} GB usable backup space.
           <button
-            onClick={() =>
-              void downloadPendingPackages().catch((error) =>
-                setError(String(error)),
-              )
-            }
+            disabled={backupExporting}
+            onClick={() => void exportGuestBackup()}
           >
-            Download recording backup
+            {backupExporting ? 'Preparing ZIP…' : 'Download backup ZIP'}
           </button>
+          {backupShareable && (
+            <button onClick={shareGuestBackup}>Share exported ZIP</button>
+          )}
         </div>
       )}
       <header className="app-header">
@@ -1468,60 +1593,11 @@ function App() {
               </div>
             </div>
           )}
-          {session?.access.role === 'guest' &&
-            active &&
-            !view.selfConsent &&
-            !view.selfExempt &&
-            view.status !== 'In studio' && (
-              <RecordingConsent
-                onRequestExclusion={() =>
-                  session.send({ v: 1, type: 'request-recording-exclusion' })
-                }
-                exclusionPending={view.exclusionRequested}
-                onAccept={() =>
-                  session.send({ v: 1, type: 'consent', allow: true })
-                }
-                onLeave={() => void leave()}
-              />
-            )}
-          {consentPrompt &&
-            session?.access.role === 'guest' &&
-            !view.selfConsent &&
-            !view.selfExempt &&
-            !(active && view.status !== 'In studio') && (
-              <RecordingConsent
-                recording={active}
-                onAccept={() => {
-                  session.send({ v: 1, type: 'consent', allow: true });
-                  dismissReminder();
-                }}
-                onLeave={() => {
-                  dismissReminder();
-                  setLeaveOpen(true);
-                }}
-              />
-            )}
           {view.obsActive && session?.access.role === 'guest' && (
             <div className="obs-output-notice">
               <strong>OBS output is enabled</strong>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={view.obsConsent === true}
-                  onChange={(e) =>
-                    session.send({
-                      v: 1,
-                      type: 'obs-consent',
-                      allow: e.target.checked,
-                    })
-                  }
-                />{' '}
-                Allow my live audio and video in OBS
-              </label>
               <small>
-                The host may record or broadcast this feed in OBS independently
-                of the studio recording controls. You can withdraw this
-                permission at any time.
+                The host may record or livestream this session through OBS.
               </small>
             </div>
           )}
@@ -1536,31 +1612,25 @@ function App() {
           {session?.access.role === 'guest' && (
             <button
               className="link-button"
-              onClick={() =>
-                void downloadPendingPackages()
-                  .then((found) => {
-                    if (!found)
-                      setNotice(
-                        'No pending recording packages on this device.',
-                      );
-                  })
-                  .catch((e) => setError(String(e)))
-              }
+              disabled={backupExporting}
+              onClick={() => void exportGuestBackup()}
             >
-              Download pending packages
+              {backupExporting ? 'Preparing ZIP…' : 'Download backup ZIP'}
             </button>
           )}
           {session?.access.role === 'guest' && view.recording !== undefined && (
             <div className="consent-panel">
-              {view.selfExempt ? (
-                <p>Excluded from this recording by the host.</p>
-              ) : active && view.selfConsent ? (
+              <p>
+                {view.selfExempt
+                  ? 'Excluded from this recording by the host.'
+                  : view.recordingIssue
+                    ? 'Your track is interrupted. The host’s take is still running.'
+                    : active
+                      ? 'Your audio and video are being recorded.'
+                      : 'Joining authorizes recording and livestreaming during this session.'}
+              </p>
+              {!view.selfExempt && (
                 <>
-                  <p>
-                    {view.recordingIssue
-                      ? 'Your track is interrupted. The host’s take is still running.'
-                      : 'Your audio and video are being recorded.'}
-                  </p>
                   <button
                     disabled={view.exclusionRequested}
                     onClick={() =>
@@ -1575,31 +1645,10 @@ function App() {
                       : 'Request recording exclusion'}
                   </button>
                   <small>
-                    Recording continues until the host approves. Leave the
-                    studio to stop your capture immediately.
+                    Recording continues until the host approves. You can always
+                    leave the studio.
                   </small>
                 </>
-              ) : (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={view.selfConsent === true}
-                    onChange={(event) =>
-                      session.send({
-                        v: 1,
-                        type: 'consent',
-                        allow: event.target.checked,
-                      })
-                    }
-                  />
-                  <span>
-                    Allow the host to record my call audio and video
-                    <small>
-                      Recording is required to stay during a take unless the
-                      host approves exclusion. You can always leave.
-                    </small>
-                  </span>
-                </label>
               )}
               {view.recordingIssue && (
                 <button
@@ -2095,7 +2144,7 @@ function App() {
                     if (
                       !(await ask(
                         'Leave with pending uploads?',
-                        'Some packages have not reached the host. A backup download will be requested before leaving. Keep the downloaded .ospack file and this browser’s site data; automatic old-upload resumption after rejoining is not available.',
+                        'Some packages have not reached the host. A backup download will be requested before leaving. Keep the downloaded ZIP file and this browser’s site data; automatic old-upload resumption after rejoining is not available.',
                         'Download backup and leave',
                       ))
                     )

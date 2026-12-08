@@ -139,3 +139,17 @@ it('accepts scoped recording negotiation but rejects recording payloads on signa
     ),
   ).toThrow();
 });
+
+it('requires the known join permission notice version when accepting recording/broadcast at entry', () => {
+  const message = {
+    v: 1,
+    type: 'auth',
+    token: 'a'.repeat(64),
+    name: 'Guest',
+    joinConsent: 'recording-and-broadcast-v1',
+  };
+  expect(parseClient(JSON.stringify(message))).toEqual(message);
+  expect(() =>
+    parseClient(JSON.stringify({ ...message, joinConsent: true })),
+  ).toThrow();
+});

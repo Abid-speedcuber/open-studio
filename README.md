@@ -30,9 +30,11 @@ Build from source using the commands below. Build outputs are written to `releas
 1. Choose a recording folder with enough free space.
 2. For remote guests, open **Settings → Integrations**, set up ngrok, and enter your own account authtoken. Select **Automatic ngrok tunnel** under **Connection**. You can use your own HTTPS proxy instead.
 3. Create a studio and share its fresh invitation. A local-computer-only link will not work on another device.
-4. Admit guests or enable auto-admit. Guests can join without a microphone/camera and enable them later.
-5. Get recording consent, then start the take. Stop and wait for **Take saved / Saved on host** before closing anything.
+4. Guests choose **Join studio**, **Join without mic**, or **Join without camera**, with a recording and livestream notice shown before entry. Admit guests or enable auto-admit.
+5. Start the take. Joining grants recording and livestream permission for the session. Stop and wait for **Take saved / Saved on host** before closing anything.
 6. Compile to independent WAV tracks and WebM or MP4 video. FFmpeg is included in packaged builds.
+
+Guest invitations show three choices: **Join studio**, **Join without mic**, and **Join without camera**. The join screen explains recording and livestreaming before entry; choosing an option grants permission for that session. No separate recording or OBS checkbox is required. Guests receive a generated name and can change it after joining. If devices are unavailable, they can still enter and enable devices later. Host admission follows the existing auto-admit setting. Guests may request host-approved recording exclusion or leave; these actions never stop the host’s take.
 
 Guest device access needs trusted HTTPS outside the host computer. The proxy/tunnel serves invite pages and forwards room signaling WebSockets. Live audio/video and source recording packages travel over encrypted WebRTC, directly or through a host-configured TURN server; they never use the tunnel. See [network troubleshooting](docs/TROUBLESHOOTING.md).
 
@@ -40,14 +42,16 @@ Guest device access needs trusted HTTPS outside the host computer. The proxy/tun
 
 Each participant captures Opus audio and VP8 video on their own device. Packages are staged in guest browser storage, transferred continuously, and removed there only after the host acknowledges a verified disk write. Live call quality and source recording quality are separate.
 
-Pending guest storage is bounded to 128 MiB per browser origin, with a 32 MiB capture queue. Keep the guest page open until uploads finish. On failure, use **Download pending packages**; browser storage is not a guarantee against eviction, clearing data, or losing the newest unfinished fragment. Full reload does not automatically resume an old upload session.
+Pending guest storage defaults to **1.5 GB per browser origin**, adjustable in **Settings → Guest backups**, with a 32 MiB capture queue. The choice is remembered on that device/origin. Keep the guest page open until uploads finish. After a capture/transfer failure, the app attempts a backup ZIP download; if blocked by the browser, use **Download backup ZIP**. Export keeps the browser originals. The ZIP includes numbered packages, recovery instructions and a Python 3 recovery helper. On supported phones, **Share exported ZIP** opens the system share sheet after export; otherwise share it from Files/Downloads. Keep the studio in the foreground during recording/export. Healthy calls upload continuously with adaptive pacing; elevated loss, jitter or latency makes uploads back off, with severe congestion temporarily pausing uploads. Bandwidth estimates do not permanently hold back a healthy call’s uploads. If a connection cannot sustain both the call and recording transfer, the unsent backlog remains available for ZIP recovery. The effective cap is reduced using the browser’s available-storage estimate, keeping room for a ZIP copy plus at least 256 MiB of reserve; without an estimate, a conservative 128 MiB cap applies. This cannot guarantee device-wide free space. Existing backups are never deleted to make room; browser storage is not a guarantee against eviction, clearing data, or losing the newest unfinished fragment. Full reload does not automatically resume an old upload session.
+
+Recording size is unlimited by default for both sessions and participants; the 256 MiB free-disk reserve still applies. Optional budgets are available in Recording settings and apply to the next studio. Guest browser backlog limits remain separate.
 
 Host folders retain original packages and metadata, including the recording stop reason. Lost host sessions are marked incomplete rather than presented as a normal completed take. Each take also includes `compile-recording.sh` (Linux) or `compile-recording.bat` (Windows), compiler helpers, and `COMPILING.txt`. Run the script later if you forgot to compile. Exports go into a new `export-*` directory without overwriting originals. Optional flags: `--mp4`, `--webm`, or `--interrupted` after closing a crashed studio. Older takes receive scripts when their destination is opened.
 
-The app can inspect interrupted takes. To merge a guest’s `.ospack` backup into its matching host take, close the studio and use:
+The app can inspect interrupted takes. To merge a guest’s `.zip` backup (older `.ospack` files are also supported) into its matching host take, close the studio and use:
 
 ```sh
-python3 scripts/recover-pending.py guest.ospack --recordings /path/to/recordings
+python3 scripts/recover-pending.py guest.zip --recordings /path/to/recordings
 ```
 
 For a crash-interrupted manifest still marked recording, add `--interrupted` only after closing the host. Preserve all originals before recovery.
@@ -57,12 +61,12 @@ Added voice effects are off by default. Echo cancellation is independently enabl
 ## Live podcasts with OBS
 
 1. On the host, open **OBS director** and enable **OBS output**. A green dot appears on its toolbar icon.
-2. Each guest checks **Allow my live audio and video in OBS**. This is separate from source-recording consent.
+2. Guests agree to recording and livestreaming when they choose a join option. Their permission also covers OBS output enabled later in that studio session.
 3. Copy a **Solo view** link per participant, or use **Group scene** for an automatic layout.
-4. In OBS on the **same host PC**, add a **Browser Source**, paste the URL, and enable **Control audio via OBS**. Use a 1920×1080 canvas; actual picture detail depends on the source.
+4. In OBS on the **same host PC**, add a **Browser Source**, paste the URL, and enable **Control audio via OBS**. In **Advanced Audio Properties**, set **Audio Monitoring → Monitor Off** and listen through Open Studio. Use a 1920×1080 canvas; actual picture detail depends on the source.
 5. Use solo sources for individual audio filters, mixing, cropping, overlays, and live scene switching. Record or stream with OBS’s own controls.
 
-OBS filters affect its programme, not the guests’ call audio or separately saved originals. Avoid duplicating the same sound through Desktop Audio. Keep sources active across scene changes for faster switching. If audio playback is blocked, use **Interact → Enable playback**. If Browser Source is missing, install OBS with its [browser-source plugin](https://github.com/obsproject/obs-browser).
+OBS filters affect its programme, not the guests’ call audio or separately saved originals. Capture each participant once: use group audio or solo audio sources, and avoid duplicate Desktop Audio or Mic/Aux capture. Use **Video only** links when adding extra visual layouts. Close any source links playing in ordinary browser tabs. Monitoring the group feed plays your own microphone back to you; monitoring guest feeds while listening through Open Studio doubles their sound. Keep sources active across scene changes for faster switching. If audio playback is blocked, use **Interact → Enable playback**. If Browser Source is missing, install OBS with its [browser-source plugin](https://github.com/obsproject/obs-browser).
 
 Output uses a separate loopback-only service; OBS viewers do not consume guest slots. Links expire on studio close, output disable, rotation, or consent revocation. Do not share these private links. Up to eight viewer pages are supported, with extra host encoding load. OBS receives available live-call media, not source-quality packages. VDO.Ninja is not embedded or required.
 

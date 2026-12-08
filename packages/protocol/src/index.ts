@@ -1,6 +1,7 @@
 import type { RecordingSignal } from './recording.ts';
 /** Provider-independent signaling. Recording data is never a valid message. */
 export const VERSION = 1;
+export const JOIN_CONSENT = 'recording-and-broadcast-v1' as const;
 export const MAX_MESSAGE_BYTES = 24 * 1024;
 export const MAX_PARTICIPANTS = 4;
 export type Description = { type: 'offer' | 'answer'; sdp: string };
@@ -43,7 +44,14 @@ export type Participant = {
   recordingLease?: boolean;
 };
 export type ClientMessage =
-  | { v: 1; type: 'auth'; token: string; name: string; resume?: string }
+  | {
+      v: 1;
+      type: 'auth';
+      token: string;
+      name: string;
+      resume?: string;
+      joinConsent?: typeof JOIN_CONSENT;
+    }
   | { v: 1; type: 'rename'; name: string }
   | { v: 1; type: 'obs-consent'; allow: boolean }
   | { v: 1; type: 'leave' }
@@ -160,6 +168,7 @@ export function parseClient(raw: string): ClientMessage {
   if (!isRecord(m) || m.v !== VERSION) throw new Error('Unsupported protocol');
   if (
     m.type === 'auth' &&
+    (m.joinConsent === undefined || m.joinConsent === JOIN_CONSENT) &&
     (m.resume === undefined ||
       (typeof m.resume === 'string' && /^[a-f0-9]{64}$/.test(m.resume))) &&
     typeof m.token === 'string' &&
@@ -173,6 +182,7 @@ export function parseClient(raw: string): ClientMessage {
       type: 'auth',
       token: m.token,
       name: m.name.trim(),
+      ...(m.joinConsent === JOIN_CONSENT ? { joinConsent: JOIN_CONSENT } : {}),
       ...(m.resume ? { resume: m.resume as string } : {}),
     };
   if (

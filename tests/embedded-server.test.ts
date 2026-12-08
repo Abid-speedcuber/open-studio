@@ -12,6 +12,7 @@ import {
   type EmbeddedOptions,
 } from '../native/server/embedded';
 import {
+  JOIN_CONSENT,
   parseServer,
   type ServerMessage,
   type IceConfig,
@@ -50,6 +51,7 @@ async function client(
   token: string,
   name = 'Guest',
   native = false,
+  joinConsent = false,
 ) {
   const ws = new WebSocket(
     `${origin.replace('http:', 'ws:')}/rooms/${room}/socket`,
@@ -58,7 +60,15 @@ async function client(
   const messages: ServerMessage[] = [];
   ws.on('message', (raw) => messages.push(parseServer(String(raw))));
   await once(ws, 'open');
-  ws.send(JSON.stringify({ v: 1, type: 'auth', token, name }));
+  ws.send(
+    JSON.stringify({
+      v: 1,
+      type: 'auth',
+      token,
+      name,
+      ...(joinConsent ? { joinConsent: JOIN_CONSENT } : {}),
+    }),
+  );
   await wait(() =>
     messages.some((m) => m.type === 'welcome' || m.type === 'error'),
   );
@@ -757,4 +767,157 @@ it('isolates a guest capture failure instead of ending the host take', async () 
     );
   });
   expect(issues).toHaveBeenCalledOnce();
+});
+
+it('accepts disclosed recording/broadcast permission at join and auto-admits late arrivals without changing the take', async () => {
+  const addParticipant = vi.fn(async () => {});
+  const { server, room, origin } = await fixture(60000, [], {
+    autoAdmit: true,
+    addParticipant,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const takeId = randomUUID();
+  server.prepareRecording(takeId);
+  host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
+  await wait(() =>
+    host.messages.some((m) => m.type === 'roster' && m.recording?.active),
+  );
+  const guest = await client(
+    origin,
+    room.id,
+    room.guestToken,
+    'Joined guest',
+    false,
+    true,
+  );
+  const welcome = guest.messages.find((m) => m.type === 'welcome');
+  if (welcome?.type !== 'welcome') throw new Error('No welcome');
+  expect(welcome.peers.find((p) => p.id === welcome.self)).toMatchObject({
+    admitted: true,
+    consent: true,
+    recordingLease: true,
+  });
+  expect(welcome.recording).toMatchObject({ active: true, takeId });
+  expect(addParticipant).toHaveBeenCalledWith({
+    id: welcome.self,
+    name: 'Joined guest',
+  });
+  for (const enabled of [true, false, true]) {
+    server.setObsActive(enabled);
+    await wait(() => {
+      const m = guest.messages.at(-1);
+      return (
+        m?.type === 'roster' &&
+        m.obsActive === enabled &&
+        m.peers.find((p) => p.id === welcome.self)?.obsConsent === enabled
+      );
+    });
+  }
+  guest.ws.send(JSON.stringify({ v: 1, type: 'request-recording-exclusion' }));
+  await wait(() => {
+    const m = host.messages.at(-1);
+    return (
+      m?.type === 'roster' &&
+      !!m.peers.find((p) => p.id === welcome.self)?.exclusionRequested
+    );
+  });
+  for (const allow of [true, false]) {
+    host.ws.send(
+      JSON.stringify({
+        v: 1,
+        type: 'recording-exclusion',
+        peer: welcome.self,
+        allow,
+      }),
+    );
+    await wait(() => {
+      const m = guest.messages.at(-1);
+      return (
+        m?.type === 'roster' &&
+        m.peers.find((p) => p.id === welcome.self)?.recordingExempt === allow
+      );
+    });
+    const m = guest.messages.at(-1);
+    expect(m?.type === 'roster' && m.recording).toMatchObject({
+      active: true,
+      takeId,
+    });
+    expect(
+      m?.type === 'roster' && m.peers.find((p) => p.id === welcome.self),
+    ).toMatchObject({ admitted: true, consent: true });
+  }
+});
+
+it.each([
+  'stop',
+  'pause',
+  'capture failure',
+  'withdraw',
+  'leave',
+  'disconnect',
+  'invalid package',
+])('keeps the host take active after a guest %s', async (action) => {
+  const { server, room, origin } = await fixture(60000, [], {
+    autoAdmit: true,
+    reconnectGraceMs: 10,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const guest = await client(
+    origin,
+    room.id,
+    room.guestToken,
+    'Guest',
+    false,
+    true,
+  );
+  const welcome = guest.messages.find((m) => m.type === 'welcome');
+  if (welcome?.type !== 'welcome') throw new Error('No guest');
+  const takeId = randomUUID();
+  server.prepareRecording(takeId);
+  host.ws.send(JSON.stringify({ v: 1, type: 'recording', active: true }));
+  await wait(() =>
+    guest.messages.some((m) => m.type === 'roster' && m.recording?.active),
+  );
+  const commands: Record<string, unknown> = {
+    stop: { type: 'recording', active: false },
+    pause: { type: 'recording', active: true, paused: true },
+    'capture failure': {
+      type: 'consent',
+      allow: false,
+      cause: 'capture-error',
+    },
+    withdraw: { type: 'consent', allow: false },
+    leave: { type: 'leave' },
+  };
+  if (action === 'disconnect') guest.ws.close();
+  else if (action === 'invalid package')
+    await expect(
+      server.recordingTransfer(welcome.self, welcome.mediaToken!, {
+        type: 'package',
+        bytes: new ArrayBuffer(4),
+      }),
+    ).rejects.toThrow();
+  else guest.ws.send(JSON.stringify({ v: 1, ...(commands[action] as object) }));
+  if (action === 'capture failure')
+    await wait(() => {
+      const m = host.messages.at(-1);
+      return (
+        m?.type === 'roster' &&
+        !!m.peers.find((p) => p.id === welcome.self)?.recordingIssue
+      );
+    });
+  else if (action !== 'invalid package')
+    await wait(() => {
+      const m = host.messages.at(-1);
+      return (
+        m?.type === 'roster' && !m.peers.some((p) => p.id === welcome.self)
+      );
+    });
+  const m = host.messages.at(-1);
+  expect(m?.type === 'roster' && m.recording).toMatchObject({
+    active: true,
+    paused: false,
+    takeId,
+  });
+  expect(m?.type === 'roster' && m.recording?.stopReason).toBeUndefined();
 });

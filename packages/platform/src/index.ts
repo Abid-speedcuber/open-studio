@@ -6,6 +6,7 @@ export type HostSettings = {
   listenHost: '127.0.0.1' | '0.0.0.0' | '::';
   port: number;
   iceConfig: IceConfig;
+  /** Zero disables session and participant recording-size quotas. */
   quotaGiB: number;
 };
 export type HostAccess = {
