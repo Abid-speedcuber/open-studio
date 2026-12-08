@@ -794,13 +794,27 @@ export function Settings({
                   audio still uses your selected effects.
                 </small>
               </label>
-              <label className="switch-row">
-                Compile tracks after stopping
-                <input
-                  type="checkbox"
-                  checked={preferences.autoCompile}
-                  onChange={(e) => update({ autoCompile: e.target.checked })}
-                />
+              <label>
+                Auto compile recording
+                <select
+                  value={preferences.autoCompile}
+                  onChange={(e) =>
+                    update({
+                      autoCompile: e.target.value as Preferences['autoCompile'],
+                    })
+                  }
+                >
+                  <option value="ongoing">On the go</option>
+                  <option value="end">At the end</option>
+                  <option value="never">Never</option>
+                </select>
+                <small>
+                  {preferences.autoCompile === 'ongoing'
+                    ? 'Creates live track exports while recording, then finalizes aligned tracks at the end. Uses extra CPU and disk space.'
+                    : preferences.autoCompile === 'end'
+                      ? 'Compiles automatically after all available packages are saved.'
+                      : 'Keep packages and compile manually when ready.'}
+                </small>
               </label>
               <p className="hint">
                 Audio and video are saved as small recoverable packages. FFmpeg
@@ -837,7 +851,7 @@ export function Settings({
                   <RefreshCw size={18} />
                 </IconButton>
               </div>
-              {sessionId && (
+              {preferences.autoCompile === 'never' && sessionId && (
                 <button
                   className="primary"
                   disabled={compilation?.state === 'running'}
@@ -872,7 +886,7 @@ export function Settings({
                   </span>
                   {r.problems.length > 0 ? (
                     <p className="error">{r.problems.join('; ')}</p>
-                  ) : (
+                  ) : preferences.autoCompile === 'never' ? (
                     <button
                       disabled={
                         !r.validSegments || compilation?.state === 'running'
@@ -881,7 +895,7 @@ export function Settings({
                     >
                       Compile tracks
                     </button>
-                  )}
+                  ) : null}
                 </article>
               ))}
               <button onClick={() => void desktop!.openFolder()}>

@@ -88,6 +88,7 @@ export class EmbeddedServer {
   private stateRevision = 0;
   private admissionWork: Promise<void> = Promise.resolve();
   private closing = false;
+  private closeWork?: Promise<void>;
   private clients = new Set<Client>();
   private upgradeRates = new Map<string, { window: number; count: number }>();
   private room?: HostRoom;
@@ -378,7 +379,9 @@ export class EmbeddedServer {
         return;
       }
       const validPath =
-        this.room && req.url === `/rooms/${this.room.id}/socket`;
+        !this.closing &&
+        this.room &&
+        req.url === `/rooms/${this.room.id}/socket`;
       const origin = req.headers.origin;
       const validHost =
         req.headers.host &&
@@ -449,6 +452,10 @@ export class EmbeddedServer {
     this.clients.add(c);
     ws.on('message', async (raw, binary) => {
       try {
+        if (this.closing) {
+          ws.close(4004, 'Host closed the studio');
+          return;
+        }
         if (c.ws !== ws) return;
         if (binary) throw new Error('No media uploads on signaling');
         if (!rateAllowed(c, Date.now())) throw new Error('Message rate limit');
@@ -866,6 +873,8 @@ export class EmbeddedServer {
     ws.on('error', () => ws.close(1011, 'Socket error'));
   }
   private removeClient(c: Client) {
+    const authorizedHost =
+      c.authenticated && c.peer.role === 'host' && this.clients.has(c);
     clearTimeout(c.timer);
     c.authenticated = false;
     if (c.peer.role === 'guest') {
@@ -882,8 +891,10 @@ export class EmbeddedServer {
       this.finishedUploads.add(c.peer.id);
     }
     this.clients.delete(c);
-    if (c.peer.role === 'host')
+    if (authorizedHost) {
       this.stopRecording('Host disconnected or left the studio', true);
+      if (!this.closing) void this.close();
+    }
     if (!this.clients.size) this.lastEmpty = Date.now();
     this.broadcast();
   }
@@ -1021,11 +1032,21 @@ export class EmbeddedServer {
     );
     return task;
   }
-  async close() {
+  close() {
+    return (this.closeWork ??= this.closeRoom());
+  }
+  private async closeRoom() {
     this.closing = true;
     clearInterval(this.healthTimer);
     clearInterval(this.idleTimer);
     const clients = [...this.clients];
+    for (const client of clients)
+      if (client.authenticated)
+        this.send(client, {
+          v: 1,
+          type: 'studio-ended',
+          reason: 'The host ended the studio.',
+        });
     await Promise.all(
       clients.map(
         (c) =>

@@ -104,6 +104,7 @@ export type ServerMessage =
     }
   | { v: 1; type: 'signal'; from: string; signal: Signal }
   | { v: 1; type: 'recording-signal'; from: string; signal: RecordingSignal }
+  | { v: 1; type: 'studio-ended'; reason: string }
   | { v: 1; type: 'consent-reminder' }
   | { v: 1; type: 'error'; message: string };
 export const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -264,6 +265,12 @@ export function parseServer(raw: string): ServerMessage {
     throw new Error('Message too large');
   const m: unknown = JSON.parse(raw);
   if (!isRecord(m) || m.v !== 1) throw new Error('Invalid server message');
+  if (
+    m.type === 'studio-ended' &&
+    typeof m.reason === 'string' &&
+    m.reason.length <= 200
+  )
+    return { v: 1, type: 'studio-ended', reason: m.reason };
   if (m.type === 'consent-reminder') return { v: 1, type: 'consent-reminder' };
   if (m.type === 'signal' && identifier(m.from) && validSignal(m.signal))
     return { v: 1, type: 'signal', from: m.from, signal: m.signal };

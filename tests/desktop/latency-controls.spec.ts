@@ -101,7 +101,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
     await expect(
-      guest.getByText('Recording locally · uploading to host', { exact: true }),
+      guest.locator('.guest-transfer[data-recording="true"]'),
     ).toBeVisible();
     await expect
       .poll(
@@ -209,7 +209,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
       timeout: 30000,
     });
     await expect(
-      guest.getByText('Saved on host', { exact: true }),
+      guest.locator('.guest-transfer[data-upload-state="saved"]'),
     ).toBeVisible();
     const take = (await readdir(destination))[0],
       directory = join(destination, take);
@@ -241,7 +241,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
     await expect(
-      guest.getByText('Recording locally · uploading to host', { exact: true }),
+      guest.locator('.guest-transfer[data-recording="true"]'),
     ).toBeVisible();
     await host.waitForTimeout(1800);
     await host.getByRole('button', { name: 'Settings', exact: true }).click();

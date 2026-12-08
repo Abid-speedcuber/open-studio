@@ -1865,3 +1865,161 @@ details[open] > summary {
 .guest-entry-card p.error {
   color: var(--red);
 }
+
+/* Guest controls stay visible even when no media devices were acquired. */
+.guest-meeting .control-dock {
+  gap: 8px;
+  padding: 8px;
+  max-width: calc(100vw - 16px);
+}
+.guest-meeting .call-controls {
+  gap: 6px;
+}
+.guest-transfer {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(20px, env(safe-area-inset-bottom));
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 5px 8px;
+  background: var(--surface);
+  color: var(--muted);
+  box-shadow: 0 4px 18px #0003;
+}
+.guest-transfer-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.guest-transfer-count {
+  display: inline-block;
+  width: 14ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.guest-transfer .icon-button {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+.guest-live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+}
+.guest-ended-card {
+  min-height: 50dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  text-align: center;
+}
+.guest-ended-card h1,
+.guest-ended-card p {
+  margin: 0;
+}
+.guest-ended-card p {
+  color: var(--muted);
+  max-width: 440px;
+  line-height: 1.5;
+}
+@media (max-width: 760px) {
+  .guest-meeting .control-dock {
+    padding: 6px;
+    gap: 4px;
+    bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .guest-meeting .call-controls {
+    gap: 4px;
+  }
+  .guest-meeting .control-dock .icon-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    border-radius: 14px;
+  }
+  .guest-transfer {
+    right: max(10px, env(safe-area-inset-right));
+    bottom: calc(82px + env(safe-area-inset-bottom));
+  }
+  .guest-meeting .stage {
+    padding-bottom: 150px;
+  }
+}
+
+.guest-meeting .toast {
+  bottom: calc(144px + env(safe-area-inset-bottom));
+  max-width: min(440px, calc(100vw - 32px));
+}
+
+.guest-entry-name {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 28px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.guest-entry-name input {
+  font-size: 18px;
+  padding: 14px;
+}
+.guest-entry-name small {
+  font-size: 12px;
+}
+.guest-entry-actions {
+  gap: 4px;
+}
+.guest-entry-actions .primary {
+  margin-bottom: 14px;
+}
+.guest-entry-actions .join-link {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--muted);
+  min-height: 40px;
+  font-size: 13px;
+  border-radius: 6px;
+}
+.guest-entry-actions .join-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+.compilation-toast {
+  gap: 12px;
+}
+.compilation-toast.above-notice {
+  bottom: 7rem;
+}
+.compile-progress {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+}
+.compile-progress svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.compile-progress circle {
+  fill: none;
+  stroke-width: 3;
+}
+.compile-progress .progress-track {
+  stroke: var(--line);
+}
+.compile-progress .progress-fill {
+  stroke: #579bed;
+  stroke-linecap: round;
+  transition: stroke-dasharray 400ms ease;
+}

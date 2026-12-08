@@ -48,6 +48,10 @@ export interface View {
   consentReminder?: number;
   activity?: string[];
   pendingPackages?: number;
+  packagesTotal?: number;
+  packagesSent?: number;
+  uploadUnavailable?: boolean;
+  ended?: boolean;
   backupReady?: number;
 }
 export class Session {
@@ -63,6 +67,7 @@ export class Session {
   private changingCapture = false;
   private captureFloor = 0;
   private recordingAt = performance.now();
+  private uploadGeneration = 0;
   private sourceTake = '';
   private backupSuggested = false;
   private finishedTakes = new Set<string>();
@@ -107,6 +112,19 @@ export class Session {
   private emit() {
     this.update({
       ...this.view,
+      uploadUnavailable:
+        this.access.role === 'guest' &&
+        (this.stopped ||
+          this.view.status === 'Reconnecting' ||
+          !!this.view.recordingIssue ||
+          !!this.upload?.failed ||
+          [...this.peers.values()].some(
+            ({ remote, peer }) =>
+              remote.participant.role === 'host' &&
+              ['failed', 'disconnected', 'closed'].includes(
+                peer.pc.connectionState,
+              ),
+          )),
       self: this.self,
       activity: [...this.activity],
       peers: this.roster
@@ -151,6 +169,11 @@ export class Session {
     ws.onmessage = (e) => {
       try {
         const m = parseServer(String(e.data));
+        if (this.stopped) return;
+        if (m.type === 'studio-ended') {
+          this.disconnect(m.reason, 'Studio ended');
+          return;
+        }
         if (m.type === 'error') {
           this.view.error = m.message;
           this.emit();
@@ -231,6 +254,7 @@ export class Session {
       }
     };
     ws.onerror = () => {
+      if (this.stopped) return;
       this.view.error =
         'Signaling unavailable. Check the configured service and network.';
       this.emit();
@@ -238,7 +262,14 @@ export class Session {
     ws.onclose = (e) => {
       if (this.stopped) return;
       if ([1008, 4001, 4003, 4004].includes(e.code)) {
-        this.disconnect(e.reason || 'Room access denied');
+        this.disconnect(
+          e.reason || 'Room access denied',
+          e.code === 4004
+            ? 'Studio ended'
+            : e.code === 4003
+              ? 'Removed from studio'
+              : 'Disconnected',
+        );
         return;
       }
       // Keep the call, local encoders and media upload alive while signaling recovers.
@@ -270,10 +301,20 @@ export class Session {
       new Date().toLocaleTimeString() + ' · ' + message,
     ].slice(-50);
   }
-  private disconnect(message: string) {
+  private disconnect(message: string, status = 'Disconnected') {
+    if (this.stopped) return;
+    this.stopped = true;
     clearTimeout(this.timer);
     clearTimeout(this.graceTimer);
+    clearInterval(this.statsTimer);
     this.graceTimer = undefined;
+    const source = this.source,
+      upload = this.upload;
+    this.source = undefined;
+    this.upload = undefined;
+    // Intentional transport teardown must not abort final durable staging.
+    upload?.close();
+    const finalized = source?.stop().catch(() => {});
     for (const entry of this.peers.values()) {
       clearTimeout(entry.fallback);
       entry.peer.close();
@@ -285,6 +326,9 @@ export class Session {
     this.recordings.clear();
     this.peers.clear();
     this.roster = [];
+    this.socket?.close();
+    void this.wakeLock?.release();
+    this.wakeLock = undefined;
     this.view.recording = {
       ...this.view.recording,
       active: false,
@@ -292,10 +336,15 @@ export class Session {
       stopReason: message.slice(0, 200),
       interrupted: true,
     };
-    this.syncCapture();
-    this.view.status = 'Disconnected';
+    this.view.ended = true;
+    this.view.status = status;
     this.view.error = message;
     this.emit();
+    void Promise.resolve(finalized).then(() => {
+      this.view.recordingUpload = 'Unsent packages retained on this device';
+      this.view.backupReady = (this.view.backupReady || 0) + 1;
+      this.emit();
+    });
   }
 
   private recordingTime() {
@@ -375,8 +424,17 @@ export class Session {
           recording &&
           !this.finishedTakes.has(recording.takeId)
         ) {
-          if (this.sourceTake !== recording.takeId) this.captureFloor = 0;
+          if (this.sourceTake !== recording.takeId) {
+            this.captureFloor = 0;
+            this.view.packagesTotal = 0;
+            this.view.packagesSent = 0;
+          }
           this.sourceTake = recording.takeId;
+          const generation = this.upload
+            ? this.uploadGeneration
+            : ++this.uploadGeneration;
+          const baseTotal = this.view.packagesTotal || 0,
+            baseSent = this.view.packagesSent || 0;
           const upload =
             this.upload ||
             new GuestUpload(
@@ -394,8 +452,11 @@ export class Session {
                 },
               },
               this.mediaToken,
-              (pending) => {
-                this.view.pendingPackages = pending;
+              (pending, total) => {
+                if (generation !== this.uploadGeneration) return;
+                this.view.pendingPackages = baseTotal - baseSent + pending;
+                this.view.packagesTotal = baseTotal + total;
+                this.view.packagesSent = baseSent + total - pending;
                 this.emit();
               },
               (state) => {
@@ -618,6 +679,7 @@ export class Session {
   }
 
   private fail(e: unknown) {
+    if (this.stopped) return;
     this.view.error = e instanceof Error ? e.message : 'Connection error';
     this.emit();
   }
@@ -712,7 +774,25 @@ export class Session {
             : this.peers.get(p.id)?.remote.stream,
       }));
   }
-  async prepareLeave() {
+  async prepareLeave(localOnly = false) {
+    if (localOnly) {
+      this.changingCapture = true;
+      const source = this.source;
+      this.source = undefined;
+      this.upload?.close();
+      for (const entry of this.recordings.values()) {
+        entry.peer.close();
+        entry.closeReceiver();
+      }
+      this.recordings.clear();
+      await source?.stop().catch(() => {});
+      await this.sourceWork;
+      this.upload = undefined;
+      this.view.recordingUpload = 'Unsent packages retained on this device';
+      this.suggestBackup();
+      this.emit();
+      return;
+    }
     await this.sourceWork;
     if (this.source) {
       const source = this.source,

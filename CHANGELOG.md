@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.1
+
+- Restored guest microphone and camera controls for every join choice, including entry without devices. Added an editable guest name, a prominent Join studio button and quieter links for joining without video, audio or both.
+- Ending a native-hosted studio now notifies and disconnects guests before closing the tunnel. Guests stop local capture, close peer connections and clear participant video when the studio ends or they are removed.
+- Simplified the mobile guest interface with an exclusion-request icon, a stable host-saved/total package counter and ZIP recovery controls when upload is unavailable. Offline leave saves local packages without waiting for an unreachable host.
+- Added automatic compilation modes: At the end (default), On the go and Never. Live exports preserve original packages; final/manual compilation shows a blue progress-circle toast, and manual compile controls appear only in Never mode.
+- Made cached media-tool setup work after moving or renaming the checkout. OpenH264 metadata is relocatable, stale build intermediates are replaced, and bundled FFmpeg now supports live export pipes.
+
 ## 0.10.0
 
 - Calls and source-recording packages use encrypted WebRTC, directly or through a host-configured TURN relay. Ngrok serves invitations and room coordination; bulk media never falls back to the tunnel.

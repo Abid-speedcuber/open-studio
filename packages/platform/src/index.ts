@@ -41,6 +41,8 @@ export type NativeRecovery = {
   problems: string[];
 };
 export type CompileStatus = {
+  /** Fraction of the current export, from zero through one. */
+  progress?: number;
   state: 'idle' | 'running' | 'completed' | 'error' | 'cancelled';
   completed: number;
   total: number;

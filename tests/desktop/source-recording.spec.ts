@@ -107,7 +107,7 @@ test('records continuous local sources, admits a device-free newcomer with conse
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
     await expect(
-      guest.getByText('Recording locally · uploading to host', { exact: true }),
+      guest.locator('.guest-transfer[data-recording="true"]'),
     ).toBeVisible();
     console.log(
       'Guest capture',
@@ -161,7 +161,7 @@ test('records continuous local sources, admits a device-free newcomer with conse
       timeout: 40000,
     });
     await expect(
-      guest.getByText('Saved on host', { exact: true }),
+      guest.locator('.guest-transfer[data-upload-state="saved"]'),
     ).toBeVisible();
     const takeId = (await readdir(destination))[0],
       directory = join(destination, takeId);

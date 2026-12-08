@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, open, access } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, open, access, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { resolve, join, relative } from 'node:path';
@@ -105,6 +105,8 @@ export async function prepareOpenH264(platform, arch, crossPrefix) {
     const info = JSON.parse(
       await readFile(join(target, 'build-info.json'), 'utf8'),
     );
+    await access(join(prefix, 'include', 'wels', 'codec_api.h'));
+    await access(join(prefix, 'lib', 'pkgconfig', 'openh264.pc'));
     ready =
       info.sha256 === sha256 &&
       info.recipe === 1 &&
@@ -113,6 +115,9 @@ export async function prepareOpenH264(platform, arch, crossPrefix) {
     /* Build. */
   }
   if (!ready) {
+    // Generated dependency files can retain paths from another checkout.
+    await rm(work, { recursive: true, force: true });
+    await mkdir(work, { recursive: true });
     checked(crossPrefix + 'g++', ['--version']);
     console.log(
       `Building static OpenH264: ${platform}/${arch}; ${join(target, 'build.log')}`,
@@ -151,6 +156,15 @@ export async function prepareOpenH264(platform, arch, crossPrefix) {
       ),
     );
   }
+  // make install writes an absolute prefix. Cached toolchains may be restored
+  // into a different checkout path, so resolve it from the .pc file instead.
+  const pkgConfig = join(prefix, 'lib', 'pkgconfig', 'openh264.pc');
+  const metadata = await readFile(pkgConfig, 'utf8');
+  const relocatable = metadata
+    .replace(/^prefix=.*$/m, 'prefix=${pcfiledir}/../..')
+    .replace(/^libdir=.*$/m, 'libdir=${prefix}/lib')
+    .replace(/^includedir=.*$/m, 'includedir=${prefix}/include');
+  if (metadata !== relocatable) await writeFile(pkgConfig, relocatable);
   return {
     version,
     sha256,

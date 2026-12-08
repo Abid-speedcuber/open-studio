@@ -921,3 +921,75 @@ it.each([
   });
   expect(m?.type === 'roster' && m.recording?.stopReason).toBeUndefined();
 });
+
+it.each(['native shutdown', 'host leave'])(
+  'ends guest access immediately on %s',
+  async (action) => {
+    const { server, room, origin } = await fixture(60000, [], {
+      autoAdmit: true,
+    });
+    const host = await client(origin, room.id, room.hostToken, 'Host', true);
+    const guest = await client(
+      origin,
+      room.id,
+      room.guestToken,
+      'Guest',
+      false,
+      true,
+    );
+    const closed = once(guest.ws, 'close');
+    if (action === 'native shutdown') await server.close();
+    else host.ws.send(JSON.stringify({ v: 1, type: 'leave' }));
+    const [code] = await closed;
+    expect(code).toBe(4004);
+    expect(
+      guest.messages.some((message) => message.type === 'studio-ended'),
+    ).toBe(true);
+    await wait(() => !server.active);
+    const status = await new Promise<number>((resolve, reject) => {
+      const request = new WebSocket(
+        `${origin.replace('http:', 'ws:')}/rooms/${room.id}/socket`,
+        { origin },
+      );
+      request.on('unexpected-response', (_req, response) => {
+        response.resume();
+        resolve(response.statusCode!);
+        request.close();
+      });
+      request.on('error', (error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED')
+          resolve(0);
+        else reject(error);
+      });
+    });
+    expect([0, 403]).toContain(status);
+  },
+);
+
+it('does not end a room when an obsolete host connection is replaced by the current host', async () => {
+  const { server, room, origin } = await fixture(60000, [], {
+    autoAdmit: true,
+  });
+  const host = await client(origin, room.id, room.hostToken, 'Host', true);
+  const guest = await client(
+    origin,
+    room.id,
+    room.guestToken,
+    'Guest',
+    false,
+    true,
+  );
+  const closed = once(host.ws, 'close');
+  const replacement = await client(
+    origin,
+    room.id,
+    room.hostToken,
+    'Host',
+    true,
+  );
+  await closed;
+  expect(replacement.messages.some((m) => m.type === 'welcome')).toBe(true);
+  expect(server.active).toBe(true);
+  expect(guest.ws.readyState).toBe(WebSocket.OPEN);
+  expect(guest.messages.some((m) => m.type === 'studio-ended')).toBe(false);
+});

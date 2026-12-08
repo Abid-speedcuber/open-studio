@@ -5,6 +5,7 @@ import {
   guestBackupLimitBytes,
 } from '../../../packages/recording/src/backup-settings';
 import { useMediaState } from './mediaState';
+import { GuestTransfer } from './GuestTransfer';
 import { ObsMode } from './ObsMode';
 import { ObsView } from './ObsView';
 import { useConfirmation } from './confirm';
@@ -30,6 +31,7 @@ import {
   Play,
   Square,
   Circle,
+  CircleSlash2,
   LoaderCircle,
   Bookmark,
   MonitorUp,
@@ -129,6 +131,7 @@ function App() {
   const [joinLink, setJoinLink] = useState('');
   const [session, setSession] = useState<Session>();
   const sessionRef = useRef<Session | undefined>(undefined);
+  const guestProgress = useRef({ sent: 0, total: 0 });
   const [view, setView] = useState<View>(emptyView);
   const [muted, setMuted] = useState(false);
   const effectiveMuted = muted || (!!preferences.pushToTalk && !talking);
@@ -146,6 +149,7 @@ function App() {
   const [elapsed, setElapsed] = useState(0);
   const recordRef = useRef<IncomingRecorder | undefined>(undefined);
   const [lastTake, setLastTake] = useState('');
+  const autoCompiled = useRef(new Set<string>());
   const [takeDirectory, setTakeDirectory] = useState('');
   const [recordStatus, setRecordStatus] = useState({
     state: 'Not recording',
@@ -166,10 +170,7 @@ function App() {
     setBackupExporting(true);
     try {
       const found = await downloadPendingPackages({ automatic });
-      if (found)
-        setNotice(
-          'Backup ZIP prepared. Check your downloads and send it to the host. Browser backups are retained.',
-        );
+      if (found) setNotice('Backup ZIP ready. Check Downloads.');
       else if (!automatic)
         setNotice('No pending recording packages on this device.');
       return found;
@@ -359,7 +360,14 @@ function App() {
         .then(() => {
           if (view.recording?.stopReason)
             setNotice('Recording stopped: ' + view.recording.stopReason);
-          if (preferences.autoCompile && lastTake) void compile(lastTake);
+          if (
+            preferences.autoCompile !== 'never' &&
+            lastTake &&
+            !autoCompiled.current.has(lastTake)
+          ) {
+            autoCompiled.current.add(lastTake);
+            void compile(lastTake);
+          }
         })
         .catch((e) => setError(String(e)));
   }, [
@@ -776,7 +784,7 @@ function App() {
     }
     return false;
   }
-  async function joinGuest(kind: 'audio' | 'video' | 'both') {
+  async function joinGuest(kind: 'audio' | 'video' | 'both' | 'none') {
     if (busy || entering) return;
     setEntering(true);
     resumeListening();
@@ -788,7 +796,7 @@ function App() {
       setStream(undefined);
       setRawAudio(undefined);
       setVoiceStatus(undefined);
-      const enabled = await preview(kind);
+      const enabled = kind === 'none' ? true : await preview(kind);
       await enter();
       if (!enabled)
         setNotice('Devices unavailable. You can enable them after joining.');
@@ -844,7 +852,39 @@ function App() {
           role: 'host',
         };
       }
-      const next = new Session(access, local, name, setView);
+      let ended = false;
+      const next: Session = new Session(access, local, name, (nextView) => {
+        if (sessionRef.current !== next) return;
+        if (access.role === 'guest') {
+          guestProgress.current = {
+            sent: nextView.packagesSent || 0,
+            total: nextView.packagesTotal || 0,
+          };
+          if (nextView.ended && !ended) {
+            ended = true;
+            captureVersion.current++;
+            const microphone = microphoneRef.current;
+            microphoneRef.current = undefined;
+            void microphone?.close().catch(() => {});
+            streamRef.current?.getTracks().forEach((track) => track.stop());
+            sharingRef.current?.getTracks().forEach((track) => track.stop());
+            streamRef.current = undefined;
+            sharingRef.current = undefined;
+            setStream(undefined);
+            setRawAudio(undefined);
+            setSharing(undefined);
+            setVoiceStatus(undefined);
+            setMuted(true);
+            setCameraOff(true);
+            setTalking(false);
+            pttHeld.current = false;
+            setParticipantsOpen(false);
+            setSettingsOpen(false);
+            setLeaveOpen(false);
+          }
+        }
+        setView(nextView);
+      });
       sessionRef.current = next;
       setSession(next);
     } catch (e) {
@@ -1026,9 +1066,18 @@ function App() {
       ) {
         session?.send({ v: 1, type: 'recording', active: false });
         await recordRef.current.stop();
+        if (
+          desktop &&
+          preferences.autoCompile !== 'never' &&
+          lastTake &&
+          !autoCompiled.current.has(lastTake)
+        ) {
+          autoCompiled.current.add(lastTake);
+          void compile(lastTake);
+        }
       }
-      if (session?.access.role === 'guest' && !skipGuestDrain)
-        await session.prepareLeave();
+      if (session?.access.role === 'guest')
+        await session.prepareLeave(skipGuestDrain || !!view.uploadUnavailable);
       if (session?.access.role === 'host' && desktop) await desktop.stopHost();
       session?.close();
       sessionRef.current = undefined;
@@ -1162,10 +1211,48 @@ function App() {
         : stream,
     [sharing, stream],
   );
+  const guest = session?.access.role === 'guest';
+  const guestEnded = guest && !!view.ended;
+  const guestTransfer =
+    (guest && (active || (view.packagesTotal || 0) > 0 || backups.count > 0)) ||
+    (!session && invitation && backups.count > 0) ? (
+      <GuestTransfer
+        sent={guest ? view.packagesSent || 0 : guestProgress.current.sent}
+        total={guest ? view.packagesTotal || 0 : guestProgress.current.total}
+        recording={guest && active}
+        recoverable={!session || !!view.uploadUnavailable || !!view.ended}
+        pending={backups.count}
+        exporting={backupExporting}
+        shareable={backupShareable}
+        message={view.recordingUpload}
+        onDownload={() => void exportGuestBackup()}
+        onShare={shareGuestBackup}
+        onRetry={
+          guest && view.recordingIssue && !guestEnded
+            ? () => session?.send({ v: 1, type: 'recording-source-ready' })
+            : undefined
+        }
+      />
+    ) : null;
   if (invitation && !session)
     return (
       <main className="guest-entry">
         <div className="guest-entry-card" aria-busy={entering}>
+          <label className="guest-entry-name">
+            Join as
+            <input
+              aria-label="Join as"
+              maxLength={60}
+              value={preferences.name}
+              placeholder={fallbackName}
+              onChange={(e) =>
+                setPreferences((p) => ({ ...p, name: e.target.value }))
+              }
+              disabled={entering}
+              autoComplete="nickname"
+            />
+            <small>You can change your name later.</small>
+          </label>
           <div className="guest-entry-actions">
             <button
               className="primary"
@@ -1175,16 +1262,25 @@ function App() {
               <ArrowUpRight size={20} /> Join studio
             </button>
             <button
-              disabled={!hydrated || busy || entering}
-              onClick={() => void joinGuest('video')}
-            >
-              <MicOff size={20} /> Join without mic
-            </button>
-            <button
+              className="join-link"
               disabled={!hydrated || busy || entering}
               onClick={() => void joinGuest('audio')}
             >
-              <VideoOff size={20} /> Join without camera
+              Join without video
+            </button>
+            <button
+              className="join-link"
+              disabled={!hydrated || busy || entering}
+              onClick={() => void joinGuest('video')}
+            >
+              Join without mic
+            </button>
+            <button
+              className="join-link"
+              disabled={!hydrated || busy || entering}
+              onClick={() => void joinGuest('none')}
+            >
+              Join without mic and video
             </button>
           </div>
           <p>
@@ -1192,26 +1288,13 @@ function App() {
             livestream your audio and video during this studio session. You can
             ask the host to exclude you from recording, or leave at any time.
           </p>
-          {backups.count > 0 && (
-            <div className="compile-strip" role="status">
-              {backups.count} unsent packages saved on this device.
-              <button
-                disabled={backupExporting}
-                onClick={() => void exportGuestBackup()}
-              >
-                {backupExporting ? 'Preparing ZIP…' : 'Download backup ZIP'}
-              </button>
-              {backupShareable && (
-                <button onClick={shareGuestBackup}>Share exported ZIP</button>
-              )}
-            </div>
-          )}
           {error && (
             <p role="alert" className="error">
               {error}
             </p>
           )}
         </div>
+        {guestTransfer}
       </main>
     );
   return (
@@ -1219,7 +1302,7 @@ function App() {
       className={`studio-app ${session?.access.role === 'guest' ? 'guest-meeting' : ''} ${invitation && !session ? 'guest-prejoin' : ''} ${participantsOpen ? 'participants-open' : ''}`}
     >
       {confirmation}
-      {backups.count > 0 && (
+      {backups.count > 0 && !guest && !invitation && (
         <div className="compile-strip" role="status">
           {backups.count} recording packages pending on this device ·{' '}
           {(backups.bytes / 1e9).toFixed(2)} GB of{' '}
@@ -1263,7 +1346,7 @@ function App() {
           ) : null}
         </div>
         <div className="header-actions">
-          {session?.access.role === 'guest' && (
+          {session?.access.role === 'guest' && !guestEnded && (
             <IconButton
               label="Participants"
               aria-expanded={participantsOpen}
@@ -1277,6 +1360,17 @@ function App() {
             <button className="invite-button" onClick={() => void copyInvite()}>
               <UserPlus size={16} /> Invite
             </button>
+          )}
+          {guest && view.obsActive && !guestEnded && (
+            <span
+              className="guest-live-indicator"
+              role="status"
+              aria-label="OBS output is enabled"
+              title="The host may record or livestream this session through OBS"
+            >
+              <MonitorPlay size={18} />
+              <span className="live-dot red" />
+            </span>
           )}
           {nativeHost && (
             <IconButton
@@ -1299,7 +1393,7 @@ function App() {
           </IconButton>
         </div>
       </header>
-      {(error || view.error || initialInvite.error) && (
+      {(error || (!guestEnded && view.error) || initialInvite.error) && (
         <div className="alert-bar" role="alert">
           <span>{error || view.error || initialInvite.error}</span>
           <IconButton label="Dismiss error" onClick={() => setError('')}>
@@ -1334,50 +1428,105 @@ function App() {
           </IconButton>
         </div>
       )}
+      {compilation.state === 'running' && (
+        <div
+          className={`toast compilation-toast ${notice ? 'above-notice' : ''}`}
+          role="status"
+        >
+          <span>Compiling</span>
+          <span
+            className="compile-progress"
+            role="progressbar"
+            aria-label="Compilation progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round((compilation.progress || 0) * 100)}
+            title={compilation.message}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle className="progress-track" cx="12" cy="12" r="9" />
+              <circle
+                className="progress-fill"
+                cx="12"
+                cy="12"
+                r="9"
+                pathLength="100"
+                strokeDasharray={`${(compilation.progress || 0) * 100} 100`}
+              />
+            </svg>
+          </span>
+          <IconButton
+            label="Cancel compilation"
+            onClick={() => void desktop?.cancelCompile()}
+          >
+            <X size={14} />
+          </IconButton>
+        </div>
+      )}
       <div className={`workspace ${!session ? 'lobby' : ''}`}>
         <section className="stage">
-          <div className="stage-heading">
-            <div>
-              <h1>{session ? 'Studio' : 'Preview'}</h1>
-            </div>
-            <span className="status-pill">
-              <span
-                className={`live-dot ${view.status === 'In studio' ? 'green' : ''}`}
-              />
-              {view.status === 'Preflight' ? 'Preflight' : view.status}
-            </span>
-          </div>
-          <div className="grid">
-            <Tile
-              stream={previewStream}
-              name={preferences.name || fallbackName}
-              local
-              status={microphoneOff ? 'Microphone off' : 'Devices ready'}
-            />
-            {admitted
-              .filter(() => ['In studio', 'Reconnecting'].includes(view.status))
-              .map((p) => (
-                <Tile
-                  key={p.participant.id}
-                  stream={p.stream}
-                  name={p.participant.name}
-                  status={
-                    p.state === 'connected'
-                      ? p.stats?.route === 'relayed'
-                        ? 'Connected · TURN'
-                        : 'Connected · direct'
-                      : p.state
-                  }
-                  stats={p.stats}
-                  volume={deafened ? 0 : (volumes[p.participant.id] ?? 1)}
-                  onVolume={(value) =>
-                    setVolumes({ ...volumes, [p.participant.id]: value })
-                  }
-                  speakerId={preferences.speakerId}
+          {!guestEnded && (
+            <div className="stage-heading">
+              <div>
+                <h1>{session ? 'Studio' : 'Preview'}</h1>
+              </div>
+              <span className="status-pill">
+                <span
+                  className={`live-dot ${view.status === 'In studio' ? 'green' : ''}`}
                 />
-              ))}
-          </div>
-          {stream && (
+                {view.status === 'Preflight' ? 'Preflight' : view.status}
+              </span>
+            </div>
+          )}
+          {guestEnded ? (
+            <div className="guest-ended-card">
+              <LogOut size={30} />
+              <h1>{view.status}</h1>
+              <p>
+                {view.error || 'You are no longer connected to this studio.'}
+              </p>
+              {backups.count > 0 && (
+                <p>
+                  Your unsent recording packages are safe on this device.
+                  Download the ZIP using the recovery button below.
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="grid">
+              <Tile
+                stream={previewStream}
+                name={preferences.name || fallbackName}
+                local
+                status={microphoneOff ? 'Microphone off' : 'Devices ready'}
+              />
+              {admitted
+                .filter(() =>
+                  ['In studio', 'Reconnecting'].includes(view.status),
+                )
+                .map((p) => (
+                  <Tile
+                    key={p.participant.id}
+                    stream={p.stream}
+                    name={p.participant.name}
+                    status={
+                      p.state === 'connected'
+                        ? p.stats?.route === 'relayed'
+                          ? 'Connected · TURN'
+                          : 'Connected · direct'
+                        : p.state
+                    }
+                    stats={p.stats}
+                    volume={deafened ? 0 : (volumes[p.participant.id] ?? 1)}
+                    onVolume={(value) =>
+                      setVolumes({ ...volumes, [p.participant.id]: value })
+                    }
+                    speakerId={preferences.speakerId}
+                  />
+                ))}
+            </div>
+          )}
+          {(stream || session) && !guestEnded && (
             <div className="control-dock">
               <div className="call-controls">
                 {session && (
@@ -1433,7 +1582,7 @@ function App() {
                         return;
                       }
                       stream
-                        .getVideoTracks()
+                        ?.getVideoTracks()
                         .forEach((t) => (t.enabled = videoOff));
                       session?.setRecordingVideoEnabled(videoOff);
                       recordRef.current?.setVideoEnabled(videoOff);
@@ -1443,12 +1592,36 @@ function App() {
                     {videoOff ? <VideoOff size={21} /> : <Video size={21} />}
                   </IconButton>
                 )}
-                <IconButton
-                  label="Device settings"
-                  onClick={() => setSettingsOpen(true)}
-                >
-                  <Settings2 size={20} />
-                </IconButton>
+                {guest && (
+                  <IconButton
+                    label={
+                      view.selfExempt
+                        ? 'Recording exclusion approved'
+                        : view.exclusionRequested
+                          ? 'Exclusion requested'
+                          : 'Request recording exclusion'
+                    }
+                    className={view.selfExempt ? 'selected' : ''}
+                    aria-pressed={!!view.selfExempt}
+                    disabled={!!view.selfExempt || !!view.exclusionRequested}
+                    onClick={() =>
+                      session.send({
+                        v: 1,
+                        type: 'request-recording-exclusion',
+                      })
+                    }
+                  >
+                    <CircleSlash2 size={21} />
+                  </IconButton>
+                )}
+                {!guest && (
+                  <IconButton
+                    label="Device settings"
+                    onClick={() => setSettingsOpen(true)}
+                  >
+                    <Settings2 size={20} />
+                  </IconButton>
+                )}
                 {session &&
                   typeof navigator.mediaDevices?.getDisplayMedia ===
                     'function' && (
@@ -1577,7 +1750,7 @@ function App() {
                 >
                   <Bookmark size={20} />
                 </IconButton>
-                {lastTake && !active && (
+                {preferences.autoCompile === 'never' && lastTake && !active && (
                   <IconButton
                     label="Compile recordings"
                     disabled={compilation.state === 'running'}
@@ -1591,84 +1764,6 @@ function App() {
                   </IconButton>
                 )}
               </div>
-            </div>
-          )}
-          {view.obsActive && session?.access.role === 'guest' && (
-            <div className="obs-output-notice">
-              <strong>OBS output is enabled</strong>
-              <small>
-                The host may record or livestream this session through OBS.
-              </small>
-            </div>
-          )}
-          {view.recordingUpload && (
-            <div className="compile-strip" role="status">
-              {view.recordingUpload}
-              {view.pendingPackages
-                ? ` · ${view.pendingPackages} packages pending`
-                : ''}
-            </div>
-          )}
-          {session?.access.role === 'guest' && (
-            <button
-              className="link-button"
-              disabled={backupExporting}
-              onClick={() => void exportGuestBackup()}
-            >
-              {backupExporting ? 'Preparing ZIP…' : 'Download backup ZIP'}
-            </button>
-          )}
-          {session?.access.role === 'guest' && view.recording !== undefined && (
-            <div className="consent-panel">
-              <p>
-                {view.selfExempt
-                  ? 'Excluded from this recording by the host.'
-                  : view.recordingIssue
-                    ? 'Your track is interrupted. The host’s take is still running.'
-                    : active
-                      ? 'Your audio and video are being recorded.'
-                      : 'Joining authorizes recording and livestreaming during this session.'}
-              </p>
-              {!view.selfExempt && (
-                <>
-                  <button
-                    disabled={view.exclusionRequested}
-                    onClick={() =>
-                      session.send({
-                        v: 1,
-                        type: 'request-recording-exclusion',
-                      })
-                    }
-                  >
-                    {view.exclusionRequested
-                      ? 'Exclusion requested'
-                      : 'Request recording exclusion'}
-                  </button>
-                  <small>
-                    Recording continues until the host approves. You can always
-                    leave the studio.
-                  </small>
-                </>
-              )}
-              {view.recordingIssue && (
-                <button
-                  onClick={() =>
-                    session.send({ v: 1, type: 'recording-source-ready' })
-                  }
-                >
-                  Retry my recording
-                </button>
-              )}
-            </div>
-          )}
-          {compilation.state === 'running' && (
-            <div className="compile-strip" role="status">
-              <LoaderCircle className="spin" size={16} />
-              {compilation.message} · {compilation.completed}/
-              {compilation.total}
-              <button onClick={() => void desktop!.cancelCompile()}>
-                Cancel
-              </button>
             </div>
           )}
         </section>
@@ -2122,6 +2217,7 @@ function App() {
           )}
         </aside>
       </div>
+      {guestTransfer}
       <footer className="app-footer">
         <span>
           {product.name}
@@ -2133,6 +2229,7 @@ function App() {
           host={session.access.role === 'host'}
           recording={!!view.recording?.active}
           pending={view.pendingPackages || 0}
+          offline={guest && !!view.uploadUnavailable}
           busy={leaveBusy}
           error={leaveError}
           onCancel={() => setLeaveOpen(false)}

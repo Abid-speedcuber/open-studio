@@ -2,12 +2,13 @@ import { test, expect } from '@playwright/test';
 for (const choice of [
   { button: 'Join studio', audio: true, video: true },
   { button: 'Join without mic', audio: false, video: true },
-  { button: 'Join without camera', audio: true, video: false },
+  { button: 'Join without video', audio: true, video: false },
+  { button: 'Join without mic and video', audio: false, video: false },
   { button: 'Join studio', audio: true, video: true, denied: true },
 ])
   test(`${choice.button}${choice.denied ? ' with device permission denied' : ''} accepts disclosed permissions and requests only chosen devices`, async ({
     page,
-  }) => {
+  }, testInfo) => {
     let authentication: Record<string, unknown> | undefined;
     await page.routeWebSocket('**/rooms/*/socket', (socket) => {
       socket.onMessage((raw) => {
@@ -58,8 +59,11 @@ for (const choice of [
           signal: 'http://127.0.0.1:5181',
         }),
     );
-    await expect(page.getByRole('button')).toHaveCount(3);
-    await expect(page.getByRole('textbox')).toHaveCount(0);
+    await expect(page.getByRole('button')).toHaveCount(4);
+    await expect(page.getByRole('textbox', { name: 'Join as' })).toBeVisible();
+    await page.getByRole('textbox', { name: 'Join as' }).fill('Custom guest');
+    if (choice.button === 'Join studio' && !choice.denied)
+      await page.screenshot({ path: testInfo.outputPath('guest-entry.png') });
     await expect(
       page.getByText(/By choosing a join option, you agree/),
     ).toBeVisible();
@@ -80,15 +84,17 @@ for (const choice of [
       type: 'auth',
       joinConsent: 'recording-and-broadcast-v1',
     });
-    expect(authentication?.name).toMatch(/^guest_[a-f0-9]{6}$/);
+    expect(authentication?.name).toBe('Custom guest');
     const requests = await page.evaluate(
       () =>
         (window as unknown as { captureRequests: MediaStreamConstraints[] })
           .captureRequests,
     );
-    expect(requests).toHaveLength(1);
-    expect(!!requests[0].audio).toBe(choice.audio);
-    expect(!!requests[0].video).toBe(choice.video);
+    expect(requests).toHaveLength(choice.audio || choice.video ? 1 : 0);
+    if (requests.length) {
+      expect(!!requests[0].audio).toBe(choice.audio);
+      expect(!!requests[0].video).toBe(choice.video);
+    }
     await expect(
       page.getByRole('button', {
         name: 'Request recording exclusion',
@@ -96,7 +102,7 @@ for (const choice of [
       }),
     ).toBeVisible();
     await expect(
-      page.getByText('OBS output is enabled', { exact: true }),
+      page.getByLabel('OBS output is enabled', { exact: true }),
     ).toBeVisible();
     await expect(page.getByRole('checkbox')).toHaveCount(0);
     if (!choice.audio || choice.denied)

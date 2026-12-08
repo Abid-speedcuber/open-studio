@@ -153,3 +153,20 @@ it('requires the known join permission notice version when accepting recording/b
     parseClient(JSON.stringify({ ...message, joinConsent: true })),
   ).toThrow();
 });
+
+it('recognizes a bounded terminal studio-ended message', () => {
+  expect(
+    parseServer(
+      JSON.stringify({
+        v: 1,
+        type: 'studio-ended',
+        reason: 'The host ended the studio.',
+      }),
+    ),
+  ).toMatchObject({ type: 'studio-ended' });
+  expect(() =>
+    parseServer(
+      JSON.stringify({ v: 1, type: 'studio-ended', reason: 'x'.repeat(201) }),
+    ),
+  ).toThrow();
+});
