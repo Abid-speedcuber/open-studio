@@ -1,3 +1,4 @@
+import { joinStudioGuest } from '../guest-entry';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 async function createHost(page: Page) {
   await page.goto('/');
@@ -25,14 +26,7 @@ async function joinGuest(browser: Browser, url: string, name: string) {
   });
   const page = await context.newPage();
   await page.goto(url);
-  await page.getByLabel('Display name').fill(name);
-  await page
-    .getByRole('button', { name: 'Enable microphone & camera' })
-    .click();
-  await expect(
-    page.locator('.tile-label').getByText('Devices ready'),
-  ).toBeVisible({ timeout: 20000 });
-  await page.getByRole('button', { name: 'Join studio', exact: true }).click();
+  await joinStudioGuest(page, name);
   await expect(
     page.getByText('Waiting for host admission', { exact: true }),
   ).toBeVisible();
@@ -40,7 +34,9 @@ async function joinGuest(browser: Browser, url: string, name: string) {
 }
 async function assertMedia(page: Page, remoteName: string) {
   const tile = page.locator('.tile').filter({ hasText: remoteName });
-  await expect(tile.getByText('connected', { exact: true })).toBeVisible();
+  await expect(
+    tile.getByText('Connected · direct', { exact: true }),
+  ).toBeVisible();
   await expect
     .poll(() =>
       tile.locator('video').evaluate((video: HTMLVideoElement) => ({
@@ -135,7 +131,7 @@ test('four-person mesh exchanges video on all twelve directed edges', async ({
       )
       .toBe(4);
     await expect(
-      p.locator('.tile-label').getByText('connected', { exact: true }),
+      p.locator('.tile-label').getByText('Connected · direct', { exact: true }),
     ).toHaveCount(3);
   }
   for (const g of guests) await g.context.close();

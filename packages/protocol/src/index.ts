@@ -1,5 +1,7 @@
+import type { RecordingSignal } from './recording.ts';
 /** Provider-independent signaling. Recording data is never a valid message. */
 export const VERSION = 1;
+export const JOIN_CONSENT = 'recording-and-broadcast-v1' as const;
 export const MAX_MESSAGE_BYTES = 24 * 1024;
 export const MAX_PARTICIPANTS = 4;
 export type Description = { type: 'offer' | 'answer'; sdp: string };
@@ -39,9 +41,17 @@ export type Participant = {
   exclusionRequested?: boolean;
   recordingIssue?: boolean;
   recordingStalled?: boolean;
+  recordingLease?: boolean;
 };
 export type ClientMessage =
-  | { v: 1; type: 'auth'; token: string; name: string; resume?: string }
+  | {
+      v: 1;
+      type: 'auth';
+      token: string;
+      name: string;
+      resume?: string;
+      joinConsent?: typeof JOIN_CONSENT;
+    }
   | { v: 1; type: 'rename'; name: string }
   | { v: 1; type: 'obs-consent'; allow: boolean }
   | { v: 1; type: 'leave' }
@@ -51,6 +61,7 @@ export type ClientMessage =
   | { v: 1; type: 'auto-admit'; enabled: boolean }
   | { v: 1; type: 'remind-consent'; peer?: string }
   | { v: 1; type: 'signal'; to: string; signal: Signal }
+  | { v: 1; type: 'recording-signal'; to: string; signal: RecordingSignal }
   | { v: 1; type: 'admit' | 'remove'; peer: string }
   | { v: 1; type: 'lock'; locked: boolean }
   | {
@@ -73,6 +84,7 @@ export type ServerMessage =
       self: string;
       mediaToken?: string;
       liveRelay?: boolean;
+      recordingTransport?: 'webrtc';
       resumeToken?: string;
       autoAdmit?: boolean;
       obsActive?: boolean;
@@ -91,6 +103,7 @@ export type ServerMessage =
       recording?: RecordingState;
     }
   | { v: 1; type: 'signal'; from: string; signal: Signal }
+  | { v: 1; type: 'recording-signal'; from: string; signal: RecordingSignal }
   | { v: 1; type: 'consent-reminder' }
   | { v: 1; type: 'error'; message: string };
 export const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -123,6 +136,30 @@ export function validSignal(v: unknown): v is Signal {
   }
   return false;
 }
+export function validRecordingSignal(value: unknown): value is RecordingSignal {
+  if (!isRecord(value)) return false;
+  if (value.restart === true) return Object.keys(value).length === 1;
+  if (
+    Object.keys(value).length !== 2 ||
+    typeof value.connection !== 'string' ||
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
+      value.connection,
+    ) ||
+    !validSignal(value.signal)
+  )
+    return false;
+  const signal = value.signal;
+  if (Object.keys(signal).length !== 1) return false;
+  return 'description' in signal
+    ? Object.keys(signal.description).every((key) =>
+        ['type', 'sdp'].includes(key),
+      )
+    : Object.keys(signal.candidate).every((key) =>
+        ['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment'].includes(
+          key,
+        ),
+      );
+}
 export function parseClient(raw: string): ClientMessage {
   if (raw.length > MAX_MESSAGE_BYTES) throw new Error('Message too large');
   if (new TextEncoder().encode(raw).byteLength > MAX_MESSAGE_BYTES)
@@ -131,6 +168,7 @@ export function parseClient(raw: string): ClientMessage {
   if (!isRecord(m) || m.v !== VERSION) throw new Error('Unsupported protocol');
   if (
     m.type === 'auth' &&
+    (m.joinConsent === undefined || m.joinConsent === JOIN_CONSENT) &&
     (m.resume === undefined ||
       (typeof m.resume === 'string' && /^[a-f0-9]{64}$/.test(m.resume))) &&
     typeof m.token === 'string' &&
@@ -144,6 +182,7 @@ export function parseClient(raw: string): ClientMessage {
       type: 'auth',
       token: m.token,
       name: m.name.trim(),
+      ...(m.joinConsent === JOIN_CONSENT ? { joinConsent: JOIN_CONSENT } : {}),
       ...(m.resume ? { resume: m.resume as string } : {}),
     };
   if (
@@ -167,6 +206,12 @@ export function parseClient(raw: string): ClientMessage {
     };
   if (m.type === 'signal' && identifier(m.to) && validSignal(m.signal))
     return { v: 1, type: 'signal', to: m.to, signal: m.signal };
+  if (
+    m.type === 'recording-signal' &&
+    identifier(m.to) &&
+    validRecordingSignal(m.signal)
+  )
+    return { v: 1, type: 'recording-signal', to: m.to, signal: m.signal };
   if ((m.type === 'admit' || m.type === 'remove') && identifier(m.peer))
     return { v: 1, type: m.type, peer: m.peer };
   if (
@@ -223,6 +268,12 @@ export function parseServer(raw: string): ServerMessage {
   if (m.type === 'signal' && identifier(m.from) && validSignal(m.signal))
     return { v: 1, type: 'signal', from: m.from, signal: m.signal };
   if (
+    m.type === 'recording-signal' &&
+    identifier(m.from) &&
+    validRecordingSignal(m.signal)
+  )
+    return { v: 1, type: 'recording-signal', from: m.from, signal: m.signal };
+  if (
     m.type === 'error' &&
     typeof m.message === 'string' &&
     m.message.length <= 200
@@ -232,6 +283,7 @@ export function parseServer(raw: string): ServerMessage {
     (m.type === 'welcome' || m.type === 'roster') &&
     (m.obsActive === undefined || typeof m.obsActive === 'boolean') &&
     (m.liveRelay === undefined || typeof m.liveRelay === 'boolean') &&
+    (m.recordingTransport === undefined || m.recordingTransport === 'webrtc') &&
     (m.mediaToken === undefined ||
       (typeof m.mediaToken === 'string' &&
         /^[a-f0-9]{64}$/.test(m.mediaToken))) &&
@@ -278,6 +330,7 @@ export function parseServer(raw: string): ServerMessage {
           'exclusionRequested',
           'recordingIssue',
           'recordingStalled',
+          'recordingLease',
         ].every((key) => p[key] === undefined || typeof p[key] === 'boolean'),
     ) &&
     (m.type === 'roster' || identifier(m.self))

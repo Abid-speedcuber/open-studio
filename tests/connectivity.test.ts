@@ -1,6 +1,7 @@
 import { it, expect } from 'vitest';
 import {
   validateEndpoint,
+  recordingQuotaBytes,
   validateSettings,
 } from '../native/server/connectivity';
 import { validIceConfig } from '../packages/protocol/src/index';
@@ -80,4 +81,17 @@ it('adds public STUN only for remote studios unless opted out', async () => {
   expect(effectiveIceServers({ ...local, connectionMode: undefined })).toEqual(
     [],
   );
+});
+
+it('accepts unlimited storage without losing optional finite budgets or validation', async () => {
+  const { defaultPreferences } =
+    await import('../packages/platform/src/preferences');
+  const settings = structuredClone(defaultPreferences.host);
+  expect(validateSettings(settings).quotaGiB).toBe(0);
+  const unlimited = recordingQuotaBytes(settings.quotaGiB);
+  expect(unlimited).toBe(Infinity);
+  expect(unlimited / 2).toBe(Infinity);
+  expect(recordingQuotaBytes(10)).toBe(10 * 1024 ** 3);
+  for (const quotaGiB of [-1, 0.001, NaN, Infinity, 10001])
+    expect(() => validateSettings({ ...settings, quotaGiB })).toThrow();
 });

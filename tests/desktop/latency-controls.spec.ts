@@ -61,43 +61,39 @@ test('stages ahead of ACKs and safely changes destination while a take is active
     await guest.addInitScript(() => {
       const held = {
         active: true,
-        acks: [] as { socket: WebSocket; data: string }[],
+        acks: [] as { socket: RTCDataChannel; data: string }[],
       };
       (window as unknown as { heldUploads: typeof held }).heldUploads = held;
-      const Original = window.WebSocket;
-      window.WebSocket = class extends Original {
-        constructor(url: string | URL, protocols?: string | string[]) {
-          super(url, protocols);
-          if (String(url).endsWith('/media'))
-            this.addEventListener('message', (event) => {
-              if (
-                held.active &&
-                typeof event.data === 'string' &&
-                JSON.parse(event.data).type === 'ack'
-              ) {
-                event.stopImmediatePropagation();
-                held.acks.push({ socket: this, data: event.data });
-              }
-            });
-          if (String(url).endsWith('/socket'))
-            (window as unknown as { testSignal: WebSocket }).testSignal = this;
+      const bind = (channel: RTCDataChannel) => {
+        channel.addEventListener('message', (event) => {
+          if (
+            held.active &&
+            typeof event.data === 'string' &&
+            JSON.parse(event.data).type === 'ack'
+          ) {
+            event.stopImmediatePropagation();
+            held.acks.push({ socket: channel, data: event.data });
+          }
+        });
+      };
+      const Peer = window.RTCPeerConnection;
+      window.RTCPeerConnection = class extends Peer {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          this.addEventListener('datachannel', (event) => bind(event.channel));
+        }
+        createDataChannel(label: string, options?: RTCDataChannelInit) {
+          const channel = super.createDataChannel(label, options);
+          bind(channel);
+          return channel;
         }
       };
     });
     await guest.goto(invite);
     await guest
-      .getByRole('button', { name: 'Enable microphone & camera' })
-      .click();
-    await expect(
-      guest.locator('.tile-label').getByText('Devices ready'),
-    ).toBeVisible({ timeout: 20000 });
-    await guest
       .getByRole('button', { name: 'Join studio', exact: true })
       .click();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
     ).toBeEnabled({ timeout: 15000 });
@@ -178,7 +174,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
         window as unknown as {
           heldUploads: {
             active: boolean;
-            acks: { socket: WebSocket; data: string }[];
+            acks: { socket: RTCDataChannel; data: string }[];
           };
         }
       ).heldUploads;
@@ -309,7 +305,7 @@ test('stages ahead of ACKs and safely changes destination while a take is active
         window as unknown as {
           heldUploads: {
             active: boolean;
-            acks: { socket: WebSocket; data: string }[];
+            acks: { socket: RTCDataChannel; data: string }[];
           };
         }
       ).heldUploads;
@@ -343,13 +339,13 @@ test('stages ahead of ACKs and safely changes destination while a take is active
       .getByRole('dialog', { name: 'Leave with pending uploads?' })
       .getByRole('button', { name: 'Download backup and leave', exact: true })
       .click();
-    await (await download).saveAs(join(root, 'retained.ospack'));
+    await (await download).saveAs(join(root, 'retained.zip'));
     await expect(leave).not.toBeVisible();
     guest.once('dialog', (dialog) => void dialog.accept());
     await guest.reload();
     await expect(
       guest.getByRole('button', {
-        name: 'Download recording backup',
+        name: 'Download backup ZIP',
         exact: true,
       }),
     ).toBeVisible();

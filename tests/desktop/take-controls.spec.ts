@@ -1,3 +1,4 @@
+import { joinStudioGuest } from '../guest-entry';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { mkdtemp, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -70,13 +71,7 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
     guest.on('pageerror', (error) =>
       console.log('Guest page error:', error.message),
     );
-    await guest.getByLabel('Display name', { exact: true }).fill('Guest');
-    await guest
-      .getByRole('button', { name: 'Join studio', exact: true })
-      .click();
-    await guest
-      .getByRole('button', { name: 'Accept recording & continue', exact: true })
-      .click();
+    await joinStudioGuest(guest, 'Guest', 'Join without mic');
     await expect(guest.getByText('In studio', { exact: true })).toBeVisible();
     await guest
       .getByRole('button', { name: 'Enable microphone', exact: true })
@@ -89,6 +84,9 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
       guest.getByRole('button', { name: 'Mute microphone', exact: true }),
     ).toBeVisible();
     await guest.waitForTimeout(1500);
+    await guest
+      .getByRole('button', { name: 'Turn camera off', exact: true })
+      .click();
     await guest
       .getByRole('button', { name: 'Enable camera', exact: true })
       .click();
@@ -165,9 +163,6 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
     await host
       .getByRole('button', { name: 'Require recording', exact: true })
       .click();
-    await guest
-      .getByRole('button', { name: 'Accept recording & continue', exact: true })
-      .click();
     await expect(
       guest
         .locator('.stage .compile-strip')
@@ -176,7 +171,7 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
       .toBeVisible({ timeout: 15000 })
       .catch(async (error) => {
         console.log(
-          'Guest after renewed consent:',
+          'Guest after host resumed inclusion:',
           await guest.locator('body').innerText(),
         );
         throw error;

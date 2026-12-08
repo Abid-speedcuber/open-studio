@@ -20,6 +20,7 @@ import { ObsServer } from '../../../native/obs/server.ts';
 import { EmbeddedServer } from '../../../native/server/embedded.ts';
 import {
   validateSettings,
+  recordingQuotaBytes,
   effectiveIceServers,
   probeEndpoint,
 } from '../../../native/server/connectivity.ts';
@@ -125,7 +126,7 @@ async function recordingRoot(id: string) {
   }
   throw new Error('Recording not found in the selected or previous folders');
 }
-let quota = 50 * 1024 ** 3;
+let quota = Infinity;
 let shuttingDown = false;
 let startingHost = false;
 const settingsPath = () => join(app.getPath('userData'), 'destination.json');
@@ -547,7 +548,7 @@ app.whenReady().then(async () => {
                 );
               if (!managedAgent.path()) await managedAgent.install();
             }
-            quota = settings.quotaGiB * 1024 ** 3;
+            quota = recordingQuotaBytes(settings.quotaGiB);
             store = new RecordingStore(destination, quota, quota / 2);
             const next = new EmbeddedServer({
               autoAdmit: preferences.get().autoAdmit,
@@ -659,6 +660,20 @@ app.whenReady().then(async () => {
             server.prepareRecording(take.id);
             return take;
           }
+        case 'receiveRecording':
+          if (
+            !server ||
+            typeof args[0] !== 'string' ||
+            typeof args[1] !== 'string' ||
+            !args[2] ||
+            typeof args[2] !== 'object'
+          )
+            throw new Error('No authorized recording connection');
+          return server.recordingTransfer(
+            args[0],
+            args[1],
+            args[2] as import('../../../packages/protocol/src/recording.ts').RecordingRequest,
+          );
         case 'writeSegment':
           if (!store || typeof args[0] !== 'object' || args[0] === null)
             throw new Error('No recording destination');

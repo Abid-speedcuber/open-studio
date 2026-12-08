@@ -118,3 +118,38 @@ it('preserves bounded capture-stop causes and rejects arbitrary cause values', (
     ),
   ).toThrow();
 });
+
+it('accepts scoped recording negotiation but rejects recording payloads on signaling', () => {
+  const message = {
+    v: 1,
+    type: 'recording-signal',
+    to: 'host',
+    signal: {
+      connection: '12345678-1234-1234-1234-123456789abc',
+      signal: { description: { type: 'offer', sdp: 'v=0' } },
+    },
+  };
+  expect(parseClient(JSON.stringify(message))).toEqual(message);
+  expect(() =>
+    parseClient(
+      JSON.stringify({
+        ...message,
+        signal: { type: 'package', bytes: [1, 2, 3] },
+      }),
+    ),
+  ).toThrow();
+});
+
+it('requires the known join permission notice version when accepting recording/broadcast at entry', () => {
+  const message = {
+    v: 1,
+    type: 'auth',
+    token: 'a'.repeat(64),
+    name: 'Guest',
+    joinConsent: 'recording-and-broadcast-v1',
+  };
+  expect(parseClient(JSON.stringify(message))).toEqual(message);
+  expect(() =>
+    parseClient(JSON.stringify({ ...message, joinConsent: true })),
+  ).toThrow();
+});

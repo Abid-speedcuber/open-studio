@@ -6,14 +6,15 @@ import { SourceCapture } from '../../../packages/recording/src/source';
 import { GuestUpload } from '../../../packages/recording/src/upload';
 import {
   parseServer,
+  JOIN_CONSENT,
   type ClientMessage,
   type Participant,
   type RecordingState,
 } from '../../../packages/protocol/src/index';
-import { LiveRelay } from '../../../packages/rtc/src/live';
+import { RecordingPeer } from '../../../packages/rtc/src/recording-peer';
+import { receiveRecordingChannel } from '../../../packages/recording/src/receive';
 import { Peer, type PeerStats } from '../../../packages/rtc/src/index';
 import { rtcConfig, signalingUrl } from './config';
-import { listeningContext } from './listening';
 export type RoomAccess = {
   id: string;
   token: string;
@@ -47,6 +48,7 @@ export interface View {
   consentReminder?: number;
   activity?: string[];
   pendingPackages?: number;
+  backupReady?: number;
 }
 export class Session {
   private socket?: WebSocket;
@@ -62,15 +64,18 @@ export class Session {
   private captureFloor = 0;
   private recordingAt = performance.now();
   private sourceTake = '';
+  private backupSuggested = false;
   private finishedTakes = new Set<string>();
   private sourceWork: Promise<void> = Promise.resolve();
-  private relay?: LiveRelay;
+  private recordings = new Map<
+    string,
+    { peer: RecordingPeer; closeReceiver: () => void }
+  >();
   private peers = new Map<
     string,
     {
       peer: Peer;
       remote: Remote;
-      relayed: boolean;
       fallback?: ReturnType<typeof setTimeout>;
     }
   >();
@@ -140,6 +145,7 @@ export class Session {
         type: 'auth',
         token: this.access.token,
         name: this.name,
+        ...(this.access.role === 'guest' ? { joinConsent: JOIN_CONSENT } : {}),
         ...(this.resumeToken ? { resume: this.resumeToken } : {}),
       });
     ws.onmessage = (e) => {
@@ -155,6 +161,10 @@ export class Session {
           this.emit();
           return;
         }
+        if (m.type === 'recording-signal') {
+          this.recordings.get(m.from)?.peer.receive(m.signal);
+          return;
+        }
         if (m.type === 'signal') {
           this.peers.get(m.from)?.peer.receive(m.signal);
           return;
@@ -168,37 +178,6 @@ export class Session {
           this.mediaToken = m.mediaToken || '';
           this.retries = 0;
           if (m.iceConfig) this.iceConfig = m.iceConfig;
-          if (m.liveRelay && this.mediaToken && !this.relay) {
-            this.relay = new LiveRelay(
-              this.access.endpoint || signalingUrl,
-              this.access.id,
-              this.mediaToken,
-              this.stream,
-              listeningContext,
-              (id, stream) => {
-                const entry = this.peers.get(id);
-                if (!entry) return;
-                clearTimeout(entry.fallback);
-                entry.relayed = true;
-                entry.peer.close();
-                entry.remote.stream = stream;
-                entry.remote.stats = {
-                  route: 'host relay · 320×180 / up to 15 fps',
-                };
-                this.emit();
-              },
-              (id, state) => {
-                const entry = this.peers.get(id);
-                const next =
-                  state === 'Connected · host relay' ? 'connected' : state;
-                if (entry && entry.remote.state !== next) {
-                  entry.remote.state = next;
-                  this.emit();
-                }
-              },
-              (error) => this.fail(error),
-            );
-          }
         }
         const previous = new Map(this.roster.map((peer) => [peer.id, peer]));
         for (const peer of m.peers) {
@@ -279,6 +258,12 @@ export class Session {
       );
     };
   }
+  private suggestBackup() {
+    if (this.stopped || this.backupSuggested) return;
+    this.backupSuggested = true;
+    this.view.backupReady = (this.view.backupReady || 0) + 1;
+    this.emit();
+  }
   private log(message: string) {
     this.activity = [
       ...this.activity,
@@ -293,8 +278,11 @@ export class Session {
       clearTimeout(entry.fallback);
       entry.peer.close();
     }
-    this.relay?.close();
-    this.relay = undefined;
+    for (const entry of this.recordings.values()) {
+      entry.peer.close();
+      entry.closeReceiver();
+    }
+    this.recordings.clear();
     this.peers.clear();
     this.roster = [];
     this.view.recording = {
@@ -349,11 +337,13 @@ export class Session {
           } catch (error) {
             this.fail(error);
           }
+          if (this.view.status === 'Disconnected') this.suggestBackup();
           if (this.upload) {
             try {
               await this.upload.finish(this.sourceTake);
             } catch (error) {
               this.fail(error);
+              this.suggestBackup();
             } finally {
               this.upload.close();
               this.upload = undefined;
@@ -390,8 +380,19 @@ export class Session {
           const upload =
             this.upload ||
             new GuestUpload(
-              this.access.endpoint || signalingUrl,
-              this.access.id,
+              {
+                open: () => {
+                  const host = this.roster.find((p) => p.role === 'host');
+                  const peer = host && this.recordings.get(host.id)?.peer;
+                  return peer
+                    ? peer.open()
+                    : Promise.reject(
+                        new Error(
+                          'Waiting for the host WebRTC recording connection',
+                        ),
+                      );
+                },
+              },
               this.mediaToken,
               (pending) => {
                 this.view.pendingPackages = pending;
@@ -411,6 +412,7 @@ export class Session {
               (error) => this.source?.abort(error),
             );
           this.upload = upload;
+          this.backupSuggested = false;
           const source = new SourceCapture(
             recording.takeId,
             this.self,
@@ -432,6 +434,16 @@ export class Session {
                 allow: false,
                 cause: 'capture-error',
               });
+              // Wait for final encoder events and durable staging before exporting.
+              void source
+                .stop()
+                .catch(() => {})
+                .then(() => {
+                  this.view.recordingUpload =
+                    'Recording interrupted · unsent packages retained';
+                  this.suggestBackup();
+                  this.emit();
+                });
             },
             this.video,
           );
@@ -468,14 +480,12 @@ export class Session {
         } catch (error) {
           this.fail(error);
         }
-      if (this.upload)
-        try {
-          await this.upload.flush();
-        } catch (error) {
-          this.fail(error);
-          this.upload.close();
-          this.upload = undefined;
-        }
+      // Device changes wait only for durable local staging, not a network backlog.
+      // The same uploader preserves package ordering across capture epochs.
+      if (this.upload?.failed) {
+        this.upload.close();
+        this.upload = undefined;
+      }
     });
     this.sourceWork = task.catch((error) => this.fail(error));
     await task;
@@ -492,6 +502,55 @@ export class Session {
     this.source?.setVideoEnabled(false);
   }
   private reconcile() {
+    const own = this.roster.find((p) => p.id === this.self);
+    const wanted = new Set(
+      this.roster
+        .filter((p) => {
+          if (!own || p.id === this.self || p.role === own.role) return false;
+          const guest = own.role === 'guest' ? own : p;
+          return (own.admitted && p.admitted) || guest.recordingLease === true;
+        })
+        .map((p) => p.id),
+    );
+    for (const [id, entry] of this.recordings)
+      if (!wanted.has(id)) {
+        entry.peer.close();
+        entry.closeReceiver();
+        this.recordings.delete(id);
+      }
+    for (const id of wanted)
+      if (!this.recordings.has(id)) {
+        let closeReceiver = () => {};
+        const peer = new RecordingPeer(
+          this.self,
+          id,
+          this.iceConfig,
+          (signal) =>
+            this.send({ v: 1, type: 'recording-signal', to: id, signal }),
+          (channel) => {
+            closeReceiver();
+            if (this.access.role !== 'host') return;
+            const bridge = window.studioDesktop;
+            if (!bridge?.receiveRecording) {
+              channel.close();
+              this.fail(
+                new Error(
+                  'Update the host app to receive WebRTC recording packages',
+                ),
+              );
+              return;
+            }
+            closeReceiver = receiveRecordingChannel(
+              channel,
+              id,
+              bridge,
+              (error) => this.fail(error),
+            );
+          },
+          (error) => this.fail(error),
+        );
+        this.recordings.set(id, { peer, closeReceiver: () => closeReceiver() });
+      }
     const admitted = this.roster.find((p) => p.id === this.self)?.admitted;
     const desired = new Set(
       this.roster
@@ -502,7 +561,6 @@ export class Session {
       if (!desired.has(id)) {
         peer.close();
         clearTimeout(fallback);
-        this.relay?.remove(id);
         this.peers.delete(id);
       }
     for (const p of this.roster) {
@@ -518,15 +576,17 @@ export class Session {
           this.iceConfig,
           (s) => this.send({ v: 1, type: 'signal', to: p.id, signal: s }),
           (s) => {
-            if (this.peers.get(p.id)?.relayed) return;
             remote.stream = s;
             this.emit();
           },
           (s) => {
             const entry = this.peers.get(p.id);
-            if (entry?.relayed) return;
             remote.state = s;
             if (entry && s === 'connected') {
+              if (
+                this.view.error.startsWith('Direct WebRTC could not connect.')
+              )
+                this.view.error = '';
               clearTimeout(entry.fallback);
               entry.fallback = undefined;
             }
@@ -543,28 +603,20 @@ export class Session {
         this.peers.set(p.id, {
           peer,
           remote,
-          relayed: false,
           fallback: setTimeout(() => this.fallback(p.id), 7000),
         });
       }
   }
   private fallback(id: string) {
     const entry = this.peers.get(id);
-    if (
-      !entry ||
-      entry.relayed ||
-      entry.peer.pc.connectionState === 'connected'
-    )
-      return;
+    if (!entry || entry.peer.pc.connectionState === 'connected') return;
     entry.fallback = undefined;
-    if (this.relay) this.relay.request(id);
-    else {
-      entry.remote.state = 'Media blocked';
-      this.view.error =
-        'The studio is reachable, but live media is blocked. Update the host app for automatic HTTPS relay, or configure TURN in Connection settings.';
-      this.emit();
-    }
+    entry.remote.state = 'Connection blocked · configure TURN';
+    this.view.error =
+      'Direct WebRTC could not connect. Configure a TURN server in the host Connection settings or try another network. Audio, video and recordings never use the ngrok tunnel.';
+    this.emit();
   }
+
   private fail(e: unknown) {
     this.view.error = e instanceof Error ? e.message : 'Connection error';
     this.emit();
@@ -587,43 +639,66 @@ export class Session {
   }
   async replaceTrack(track: MediaStreamTrack) {
     await Promise.all(
-      [...this.peers.values()]
-        .filter((p) => !p.relayed)
-        .map((p) => p.peer.replaceTrack(track)),
+      [...this.peers.values()].map((p) => p.peer.replaceTrack(track)),
     );
     this.stream
       .getTracks()
       .filter((t) => t.kind === track.kind)
       .forEach((t) => this.stream.removeTrack(t));
     this.stream.addTrack(track);
-    await this.relay?.updateStream(this.stream);
   }
   private async pollStats() {
     for (const entry of this.peers.values())
       try {
         const { peer, remote } = entry;
-        if (entry.relayed) continue;
         await peer.setVideoOutput(
           !!this.view.obsActive &&
             !!this.view.obsConsent &&
             remote.participant.role === 'host',
         );
         const stats = await peer.stats();
-        // A pending direct getStats may finish after fallback replaced/closed it.
-        // Never overwrite the active relay's diagnostics with that stale result.
-        if (this.peers.get(remote.participant.id) === entry && !entry.relayed)
+        // Ignore a stats result from a peer replaced while getStats awaited.
+        if (this.peers.get(remote.participant.id) === entry)
           remote.stats = stats;
       } catch {
         /* A closed peer has no stats. */
       }
-    this.upload?.setCallPressure(
-      Math.max(
-        0,
-        ...[...this.peers.values()].map(
-          ({ remote }) => remote.stats?.rttMs || 0,
-        ),
+    const calls = [...this.peers.values()];
+    const capacities = calls
+      .map(({ remote }) => remote.stats?.availableOutgoingBitrate)
+      .filter((value): value is number => value !== undefined);
+    this.upload?.setCallPressure({
+      connected: calls.some(
+        ({ peer }) => peer.pc.connectionState === 'connected',
       ),
-    );
+      rttMs: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.rttMs || 0),
+      ),
+      jitterMs: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.jitterMs || 0),
+      ),
+      lossFraction: Math.max(
+        0,
+        ...calls.map(({ remote }) => remote.stats?.lossFraction || 0),
+      ),
+      availableBitrate: capacities.length ? Math.min(...capacities) : undefined,
+      callBitrate: calls.reduce(
+        (total, { remote }) =>
+          total + (remote.stats?.outgoingBitrate ?? 800000),
+        0,
+      ),
+    });
+    if (
+      this.source &&
+      this.upload &&
+      !this.backupSuggested &&
+      !this.view.recordingIssue
+    )
+      this.view.recordingUpload = this.upload.transferPaused
+        ? 'Recording locally · call prioritized · packages saved on this device'
+        : 'Recording locally · uploading to host';
     if (!this.stopped) this.emit();
   }
   obsStreams(includeUnconsented = false) {
@@ -680,8 +755,11 @@ export class Session {
       clearTimeout(entry.fallback);
       entry.peer.close();
     }
-    this.relay?.close();
-    this.relay = undefined;
+    for (const entry of this.recordings.values()) {
+      entry.peer.close();
+      entry.closeReceiver();
+    }
+    this.recordings.clear();
     this.peers.clear();
   }
 }

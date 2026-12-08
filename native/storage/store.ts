@@ -107,8 +107,8 @@ export class RecordingStore {
   private chain: Promise<unknown> = Promise.resolve();
   constructor(
     root: string,
-    private quotaBytes = 50 * 1024 ** 3,
-    private participantQuotaBytes = 25 * 1024 ** 3,
+    private quotaBytes = Infinity,
+    private participantQuotaBytes = Infinity,
   ) {
     this.root = root;
   }
@@ -251,13 +251,15 @@ export class RecordingStore {
     )
       throw new Error('Invalid or duplicate recording segment');
     const { manifest, directory } = current;
+    // A participant's budget is a track failure, not a failure of the host take.
+    if (
+      (current.participantBytes.get(s.participantId) || 0) +
+        s.bytes.byteLength >
+      this.participantQuotaBytes
+    )
+      throw new Error('Participant recording storage quota reached');
     try {
-      if (
-        manifest.bytes + s.bytes.byteLength > this.quotaBytes ||
-        (current.participantBytes.get(s.participantId) || 0) +
-          s.bytes.byteLength >
-          this.participantQuotaBytes
-      )
+      if (manifest.bytes + s.bytes.byteLength > this.quotaBytes)
         throw new Error('Configured recording storage quota reached');
       if (
         (await this.space()).availableBytes <

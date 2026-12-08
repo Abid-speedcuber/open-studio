@@ -49,6 +49,8 @@ contextBridge.exposeInMainWorld(
         return result;
       });
     },
+    receiveRecording: (peer, token, request) =>
+      invoke('receiveRecording', peer, token, request),
     failRecording: (message) => invoke('failRecording', message),
     finishRecording: (failure) => invoke('finishRecording', failure),
     recover: () => invoke('recover'),

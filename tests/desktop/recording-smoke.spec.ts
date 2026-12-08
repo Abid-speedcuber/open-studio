@@ -68,18 +68,9 @@ test('saves source packages after a short signaling interruption and pause/resum
     });
     await guest.goto(invite);
     await guest
-      .getByRole('button', { name: 'Enable microphone & camera' })
-      .click();
-    await expect(
-      guest.locator('.tile-label').getByText('Devices ready'),
-    ).toBeVisible({ timeout: 20000 });
-    await guest
       .getByRole('button', { name: 'Join studio', exact: true })
       .click();
     await host.getByRole('button', { name: 'Admit', exact: true }).click();
-    await guest
-      .getByLabel('Allow the host to record my call audio and video')
-      .check();
     await expect(
       host.getByRole('button', { name: 'Start recording', exact: true }),
     ).toBeEnabled({ timeout: 15000 });

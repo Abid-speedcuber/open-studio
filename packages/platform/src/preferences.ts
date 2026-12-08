@@ -1,4 +1,8 @@
 import {
+  DEFAULT_GUEST_BACKUP_GB,
+  validGuestBackupGB,
+} from '../../recording/src/backup-settings.ts';
+import {
   validVideo,
   defaultVideo,
   type VideoQuality,
@@ -12,6 +16,7 @@ import {
   type VoiceSettings,
 } from '../../audio/src/settings.ts';
 export type Preferences = {
+  guestBackupGB?: number;
   name: string;
   title: string;
   audioOnly: boolean;
@@ -22,6 +27,7 @@ export type Preferences = {
   noiseSuppression: boolean;
   echoCancellation: boolean;
   callAudioDefaults?: 1;
+  recordingStorageDefaults?: 1;
   autoGainControl: boolean;
   autoCompile: boolean;
   recordingAudio?: 'original' | 'processed';
@@ -35,6 +41,7 @@ export type Preferences = {
   host: HostSettings;
 };
 export const defaultPreferences: Preferences = {
+  guestBackupGB: DEFAULT_GUEST_BACKUP_GB,
   name: '',
   title: 'Untitled session',
   audioOnly: false,
@@ -45,6 +52,7 @@ export const defaultPreferences: Preferences = {
   noiseSuppression: false,
   echoCancellation: true,
   callAudioDefaults: 1,
+  recordingStorageDefaults: 1,
   autoGainControl: false,
   autoCompile: false,
   recordingAudio: 'original',
@@ -59,7 +67,7 @@ export const defaultPreferences: Preferences = {
     publicUrl: '',
     listenHost: '127.0.0.1',
     port: 8787,
-    quotaGiB: 50,
+    quotaGiB: 0,
     connectionMode: 'local',
     iceConfig: { iceServers: [], iceTransportPolicy: 'all' },
   },
@@ -68,6 +76,13 @@ export function validatePreferences(v: unknown): Preferences {
   if (!isRecord(v) || !isRecord(v.host)) throw new Error('Invalid preferences');
   if (v.callAudioDefaults !== undefined && v.callAudioDefaults !== 1)
     throw new Error('Invalid audio defaults version');
+  if (
+    v.recordingStorageDefaults !== undefined &&
+    v.recordingStorageDefaults !== 1
+  )
+    throw new Error('Invalid storage defaults version');
+  if (v.guestBackupGB !== undefined && !validGuestBackupGB(v.guestBackupGB))
+    throw new Error('Invalid guest backup storage allowance');
   if (v.voice === undefined)
     v = {
       ...v,
@@ -133,7 +148,8 @@ export function validatePreferences(v: unknown): Preferences {
     Number(h.port) > 65535 ||
     typeof h.quotaGiB !== 'number' ||
     !Number.isFinite(h.quotaGiB) ||
-    h.quotaGiB < 0.01 ||
+    h.quotaGiB < 0 ||
+    (h.quotaGiB > 0 && h.quotaGiB < 0.01) ||
     h.quotaGiB > 10000 ||
     (h.publicStun !== undefined && typeof h.publicStun !== 'boolean') ||
     !validIceConfig(h.iceConfig) ||

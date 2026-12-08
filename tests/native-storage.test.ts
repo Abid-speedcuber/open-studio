@@ -21,10 +21,10 @@ afterEach(async () => {
   for (const root of roots.splice(0))
     await rm(root, { recursive: true, force: true });
 });
-async function fixture(quota = 1024 ** 3) {
+async function fixture(quota = 1024 ** 3, participantQuota = quota) {
   const root = await mkdtemp(join(tmpdir(), 'studio-storage-'));
   roots.push(root);
-  const store = new RecordingStore(root, quota, quota),
+  const store = new RecordingStore(root, quota, participantQuota),
     participantId = randomUUID();
   const session = await store.begin('Test take', [
     { id: participantId, name: '../Guest' },
@@ -109,7 +109,7 @@ describe('native persistence boundary', () => {
     expect(store.pending).toBe(0);
   });
   it('does not acknowledge disk quota failure as saved', async () => {
-    const { root, store, segment } = await fixture(3);
+    const { root, store, segment } = await fixture(3, 6);
     await expect(store.write(segment)).rejects.toThrow('quota');
     expect((await store.finish()).state).toBe('error');
     expect((await new RecordingStore(root).recover())[0].state).toBe('error');
@@ -214,4 +214,22 @@ it('records a stop cause and marks a disconnected take incomplete without deleti
   expect(await readFile(join(session.directory, ack.file))).toEqual(
     Buffer.from([1, 2, 3, 4]),
   );
+});
+
+it('isolates an exhausted participant budget so other tracks keep saving in the same take', async () => {
+  const { store, segment } = await fixture(100, 4);
+  const hostId = randomUUID();
+  await store.addParticipant({ id: hostId, name: 'Host' });
+  await store.write(segment);
+  await expect(store.write({ ...segment, sequence: 1 })).rejects.toThrow(
+    'Participant recording storage quota',
+  );
+  await expect(
+    store.write({ ...segment, participantId: hostId }),
+  ).resolves.toMatchObject({ segments: 2 });
+  expect(await store.finish()).toMatchObject({
+    state: 'saved',
+    bytes: 8,
+    segments: 2,
+  });
 });
