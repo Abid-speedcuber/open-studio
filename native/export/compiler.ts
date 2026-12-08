@@ -76,6 +76,7 @@ export class RecordingCompiler {
       completed: 0,
       total: 0,
       message: 'Verifying original packages',
+      progress: 0,
     };
     this.cancelled = false;
     const lists: string[] = [];
@@ -184,6 +185,7 @@ export class RecordingCompiler {
       const output = await mkdtemp(join(directory, 'export-'));
       this.status.directory = output;
       this.status.total = groups.size;
+      this.status.progress = 0.05;
       const report: {
         files: string[];
         gaps: {
@@ -333,11 +335,16 @@ export class RecordingCompiler {
             ? audioExports.get(first.participantId)
             : undefined;
         this.status.message = `Compiling ${name} ${first.kind}`;
+        const progressPath = join(output, `progress-${randomUUID()}.txt`);
+        lists.push(progressPath);
         const args = [
           '-hide_banner',
           '-loglevel',
           'error',
           '-nostdin',
+          '-progress',
+          progressPath,
+          '-nostats',
           '-n',
           ...(first.kind === 'video'
             ? ['-itsoffset', (first.startMs / 1000).toFixed(6)]
@@ -384,11 +391,27 @@ export class RecordingCompiler {
               : ['-an', '-c:v', 'copy']),
           target,
         ];
-        await this.run(executable, args, root);
+        const durationUs = entries.reduce(
+          (duration, entry) => Math.max(duration, entry.endMs * 1000),
+          1,
+        );
+        await this.run(executable, args, root, progressPath, (timeUs) => {
+          this.status.progress = Math.min(
+            0.99,
+            0.05 +
+              (0.95 *
+                (this.status.completed + Math.min(1, timeUs / durationUs))) /
+                this.status.total,
+          );
+        });
         if (first.kind === 'audio')
           audioExports.set(first.participantId, target);
         report.files.push(filename);
         this.status.completed++;
+        this.status.progress = Math.min(
+          0.99,
+          0.05 + (0.95 * this.status.completed) / this.status.total,
+        );
       }
       await writeFile(
         join(output, 'export-report.json'),
@@ -398,6 +421,7 @@ export class RecordingCompiler {
       this.status = {
         ...this.status,
         state: 'completed',
+        progress: 1,
         message: 'Independent tracks compiled. Original packages preserved.',
       };
       return this.getStatus();
@@ -412,7 +436,13 @@ export class RecordingCompiler {
       for (const list of lists) await unlink(list).catch(() => {});
     }
   }
-  private run(executable: string, args: string[], root: string) {
+  private run(
+    executable: string,
+    args: string[],
+    root: string,
+    progressPath: string,
+    onProgress: (timeUs: number) => void,
+  ) {
     return new Promise<void>((resolve, reject) => {
       const child = spawn(executable, args, {
         windowsHide: true,
@@ -421,10 +451,36 @@ export class RecordingCompiler {
       });
       this.child = child;
       let errors = '';
+      const readProgress = async () => {
+        let file;
+        try {
+          file = await open(
+            progressPath,
+            constants.O_RDONLY | constants.O_NOFOLLOW,
+          );
+          const size = (await file.stat()).size;
+          const bytes = Buffer.alloc(Math.min(4096, size));
+          await file.read(
+            bytes,
+            0,
+            bytes.length,
+            Math.max(0, size - bytes.length),
+          );
+          const matches = [
+            ...bytes.toString('utf8').matchAll(/^out_time_us=(\d+)/gm),
+          ];
+          if (matches.length) onProgress(Number(matches.at(-1)![1]));
+        } catch {
+          /* Progress is unavailable until FFmpeg starts writing it. */
+        } finally {
+          await file?.close();
+        }
+      };
       child.stderr?.on('data', (data) => {
         errors = (errors + String(data)).slice(-4096);
       });
       const interval = setInterval(() => {
+        void readProgress();
         void statfs(root, { bigint: true })
           .then((s) => {
             if (s.bavail * s.bsize < 256n * 1024n * 1024n) {

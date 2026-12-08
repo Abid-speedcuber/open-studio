@@ -6,6 +6,7 @@ import {
   copyFile,
   access,
   open,
+  rm,
 } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -34,7 +35,7 @@ try {
   await access(join(target, binary));
   if (
     previous.sha256 === sha256 &&
-    previous.recipe === 2 &&
+    previous.recipe === 3 &&
     previous.binarySha256 === (await hash(join(target, binary)))
   ) {
     console.log(`Bundled FFmpeg ready: ${platform}/${arch}`);
@@ -128,7 +129,17 @@ checked(prefix + 'gcc', ['--version']);
 checked('make', ['--version']);
 const codec = await prepareOpenH264(platform, arch, prefix);
 const work = join(target, '.work');
+// FFmpeg's generated Makefile embeds the source checkout's absolute path.
+// Reconfigure from fresh intermediates after a checkout/cache has moved.
+let previousSource = '';
+try {
+  previousSource = await readFile(join(work, '.studio-source-path'), 'utf8');
+} catch {
+  /* Older build caches have no location marker. */
+}
+if (previousSource !== source) await rm(work, { recursive: true, force: true });
 await mkdir(work, { recursive: true });
+await writeFile(join(work, '.studio-source-path'), source);
 const args = [
   '--disable-everything',
   '--disable-autodetect',
@@ -145,7 +156,7 @@ const args = [
   '--disable-programs',
   '--enable-ffmpeg',
   '--disable-avdevice',
-  '--enable-protocol=file',
+  '--enable-protocol=file,pipe',
   '--enable-demuxer=concat,matroska,wav',
   '--enable-muxer=wav,webm,matroska,mp4,mov',
   '--enable-libopenh264',
@@ -240,7 +251,7 @@ await writeFile(
     {
       version,
       sha256,
-      recipe: 2,
+      recipe: 3,
       openh264: {
         version: codec.version,
         sha256: codec.sha256,

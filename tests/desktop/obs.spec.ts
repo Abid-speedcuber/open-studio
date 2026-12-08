@@ -206,7 +206,7 @@ test('OBS solo/group output is separate from participants, respects permission a
     await guest.screenshot({ path: testInfo.outputPath('guest-mobile.png') });
 
     await expect(
-      guest.getByText('OBS output is enabled', { exact: true }),
+      guest.getByLabel('OBS output is enabled', { exact: true }),
     ).toBeVisible();
     await host
       .getByRole('button', { name: 'OBS director', exact: true })
@@ -379,7 +379,7 @@ test('OBS solo/group output is separate from participants, respects permission a
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
     await expect(
-      guest.getByText('Recording locally · uploading to host', { exact: true }),
+      guest.locator('.guest-transfer[data-recording="true"]'),
     ).toBeVisible();
     await guest.evaluate(() => {
       // Native signaling policy still honors an explicit legacy permission withdrawal.
@@ -443,7 +443,7 @@ test('OBS solo/group output is separate from participants, respects permission a
       .getByRole('button', { name: 'Disable output', exact: true })
       .click();
     await expect(
-      guest.getByText('OBS output is enabled', { exact: true }),
+      guest.getByLabel('OBS output is enabled', { exact: true }),
     ).toHaveCount(0);
     await expect
       .poll(() =>

@@ -78,7 +78,7 @@ test('saves source packages after a short signaling interruption and pause/resum
       .getByRole('button', { name: 'Start recording', exact: true })
       .click();
     await expect(
-      guest.getByText('Recording locally · uploading to host', { exact: true }),
+      guest.locator('.guest-transfer[data-recording="true"]'),
     ).toBeVisible();
     await guest.evaluate(() =>
       (window as unknown as { testSignal: WebSocket }).testSignal.close(
@@ -104,7 +104,7 @@ test('saves source packages after a short signaling interruption and pause/resum
       timeout: 30000,
     });
     await expect(
-      guest.getByText('Saved on host', { exact: true }),
+      guest.locator('.guest-transfer[data-upload-state="saved"]'),
     ).toBeVisible();
     const take = (await readdir(destination))[0],
       directory = join(destination, take);

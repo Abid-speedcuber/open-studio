@@ -231,6 +231,7 @@ export class GuestUpload {
   private closed = false;
   private failure?: Error;
   private pending = 0;
+  private total = 0;
   private hotPackages = new Map<string, NativeSegment>();
   private hotBytes = 0;
   private busy = false;
@@ -251,7 +252,7 @@ export class GuestUpload {
   constructor(
     private connection: { open(): Promise<RTCDataChannel> },
     private token: string,
-    private report: (pending: number) => void = () => {},
+    private report: (pending: number, total: number) => void = () => {},
     private recordingUpdate: (state: RecordingState) => void = () => {},
     private onFailure: (error: Error) => void = () => {},
   ) {
@@ -411,7 +412,7 @@ export class GuestUpload {
     });
   }
   write(segment: NativeSegment) {
-    this.report(++this.pending);
+    this.report(++this.pending, ++this.total);
     const id = packageId(segment);
     this.hotPackages.set(id, segment);
     this.hotBytes += segment.bytes.byteLength;
@@ -479,7 +480,7 @@ export class GuestUpload {
                 : new Error('Could not clean acknowledged backups');
             this.onFailure(this.failure);
           });
-        this.report(--this.pending);
+        this.report(--this.pending, this.total);
       } finally {
         const hot = this.hotPackages.get(id);
         if (hot) {
@@ -490,7 +491,7 @@ export class GuestUpload {
       }
     });
     this.transfers = transfer.catch((error) => {
-      if (this.failure) return;
+      if (this.failure || this.closed) return;
       this.failure =
         error instanceof Error ? error : new Error('Recording upload failed');
       this.onFailure(this.failure);

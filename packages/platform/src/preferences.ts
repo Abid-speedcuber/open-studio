@@ -29,7 +29,7 @@ export type Preferences = {
   callAudioDefaults?: 1;
   recordingStorageDefaults?: 1;
   autoGainControl: boolean;
-  autoCompile: boolean;
+  autoCompile: 'ongoing' | 'end' | 'never';
   recordingAudio?: 'original' | 'processed';
   video?: VideoQuality;
   videoExport?: 'webm' | 'mp4';
@@ -54,7 +54,7 @@ export const defaultPreferences: Preferences = {
   callAudioDefaults: 1,
   recordingStorageDefaults: 1,
   autoGainControl: false,
-  autoCompile: false,
+  autoCompile: 'end',
   recordingAudio: 'original',
   video: { ...defaultVideo },
   videoExport: 'webm',
@@ -133,10 +133,14 @@ export function validatePreferences(v: unknown): Preferences {
     'noiseSuppression',
     'echoCancellation',
     'autoGainControl',
-    'autoCompile',
   ] as const)
     if (typeof v[key] !== 'boolean')
       throw new Error('Invalid preference ' + key);
+  // Earlier versions only had an off-by-default checkbox.
+  if (typeof v.autoCompile === 'boolean' || v.autoCompile === undefined)
+    v.autoCompile = 'end';
+  if (!['ongoing', 'end', 'never'].includes(String(v.autoCompile)))
+    throw new Error('Invalid automatic compilation mode');
   const h = v.host;
   if (
     !['dark', 'light', 'system'].includes(String(v.theme)) ||

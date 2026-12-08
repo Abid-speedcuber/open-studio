@@ -7,7 +7,10 @@ import {
   PreferencesStore,
   type SecretCodec,
 } from '../native/settings/preferences';
-import { defaultPreferences } from '../packages/platform/src/preferences';
+import {
+  defaultPreferences,
+  validatePreferences,
+} from '../packages/platform/src/preferences';
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0))
@@ -170,4 +173,23 @@ it('preserves legacy custom recording budgets', async () => {
   expect((await new PreferencesStore(root, codec).load()).host.quotaGiB).toBe(
     123,
   );
+});
+
+it('defaults automatic compilation to the end, migrates the old checkbox and remembers all modes', async () => {
+  const { root, codec } = await fixture();
+  const store = new PreferencesStore(root, codec);
+  expect((await store.load()).autoCompile).toBe('end');
+  expect(
+    validatePreferences({ ...defaultPreferences, autoCompile: false })
+      .autoCompile,
+  ).toBe('end');
+  for (const mode of ['ongoing', 'end', 'never'] as const) {
+    await store.save({ ...store.get(), autoCompile: mode });
+    expect((await new PreferencesStore(root, codec).load()).autoCompile).toBe(
+      mode,
+    );
+  }
+  expect(() =>
+    validatePreferences({ ...defaultPreferences, autoCompile: 'sometimes' }),
+  ).toThrow('compilation mode');
 });

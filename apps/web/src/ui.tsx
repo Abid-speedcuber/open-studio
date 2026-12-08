@@ -354,6 +354,7 @@ export function ConfirmLeave({
   host,
   recording,
   pending,
+  offline = false,
   busy,
   error,
   onCancel,
@@ -363,6 +364,7 @@ export function ConfirmLeave({
   host: boolean;
   recording: boolean;
   pending: number;
+  offline?: boolean;
   busy: boolean;
   error: string;
   onCancel: () => void;
@@ -387,11 +389,13 @@ export function ConfirmLeave({
         {host ? 'End studio for everyone?' : 'Leave studio?'}
       </h2>
       <p>
-        {recording || pending
-          ? 'Final recording packages will be saved before leaving. Keep this window open while uploads finish.'
-          : host
-            ? 'Everyone will be disconnected. Saved recordings remain on this computer.'
-            : 'You can rejoin using your invitation link.'}
+        {!host && offline
+          ? 'The host cannot receive uploads right now. Final packages will be saved on this device. You can download the backup ZIP after leaving.'
+          : recording || pending
+            ? 'Final recording packages will be saved before leaving. Keep this window open while uploads finish.'
+            : host
+              ? 'Everyone will be disconnected. Saved recordings remain on this computer.'
+              : 'You can rejoin using your invitation link.'}
       </p>
       {error && <p role="alert">{error}</p>}
       {error && onBackupLeave && (
@@ -404,7 +408,13 @@ export function ConfirmLeave({
           Stay in studio
         </button>
         <button disabled={busy} className="primary" onClick={onConfirm}>
-          {busy ? 'Finishing uploads…' : host ? 'End studio' : 'Leave now'}
+          {busy
+            ? offline
+              ? 'Saving local packages…'
+              : 'Finishing uploads…'
+            : host
+              ? 'End studio'
+              : 'Leave now'}
         </button>
       </div>
     </dialog>

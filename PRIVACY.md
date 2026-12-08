@@ -1,6 +1,6 @@
 # Privacy
 
-Open Studio runs on the host’s computer. It has no analytics, advertising, external AI inference, automatic diagnostic uploads, or maintainer-operated recording service. Camera and microphone access begins when a participant enables devices. Voice enhancement runs locally.
+Open Studio runs on the host’s computer. It has no analytics, advertising, external AI inference, automatic diagnostic uploads, or maintainer-operated recording service. Camera and microphone access begins when a participant enables devices. Voice enhancement runs locally. An explicit studio end or removal closes the guest’s media connections and stops its active microphone/camera capture; already-staged recording packages remain available for recovery.
 
 ## Network connections
 

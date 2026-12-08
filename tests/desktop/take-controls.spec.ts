@@ -155,7 +155,8 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
       })
       .click();
     await expect(
-      guest.getByText('Excluded from this recording by the host.', {
+      guest.getByRole('button', {
+        name: 'Recording exclusion approved',
         exact: true,
       }),
     ).toBeVisible();
@@ -163,11 +164,7 @@ test('host-owned take survives guest devices, exclusion decisions and leave; mob
     await host
       .getByRole('button', { name: 'Require recording', exact: true })
       .click();
-    await expect(
-      guest
-        .locator('.stage .compile-strip')
-        .filter({ hasText: 'Recording locally · uploading to host' }),
-    )
+    await expect(guest.locator('.guest-transfer[data-recording="true"]'))
       .toBeVisible({ timeout: 15000 })
       .catch(async (error) => {
         console.log(

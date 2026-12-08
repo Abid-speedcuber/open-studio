@@ -31,6 +31,7 @@ import {
   writeRecordingLauncher,
   addMissingRecordingLaunchers,
 } from '../../../native/export/launcher.ts';
+import { LiveRecordingCompiler } from '../../../native/export/live.ts';
 import { RecordingCompiler } from '../../../native/export/compiler.ts';
 import { RecordingStore } from '../../../native/storage/store.ts';
 import type {
@@ -109,6 +110,22 @@ async function backfillLaunchers(directory: string) {
 let window: BrowserWindow;
 let server: EmbeddedServer | undefined;
 let store: RecordingStore | undefined;
+let liveCompiler: LiveRecordingCompiler | undefined;
+async function persistSegment(segment: Segment) {
+  if (!store) throw new Error('No recording destination');
+  const result = await store.write(segment);
+  try {
+    liveCompiler?.append(segment);
+  } catch (error) {
+    liveCompiler?.cancel();
+    liveCompiler = undefined;
+    console.warn(
+      'Live export stopped; original packages are safe:',
+      String(error),
+    );
+  }
+  return result;
+}
 let obs: ObsServer | undefined;
 let obsStarting = false;
 let studioPowerBlocker: number | undefined;
@@ -153,11 +170,12 @@ async function loadDestination() {
 async function stopHost() {
   if (store?.active)
     throw new Error('Stop and finalize recording before closing the studio');
+  // Deliver the terminal room message while the public tunnel still works.
+  await server?.close();
+  server = undefined;
   await obs?.close();
   obs = undefined;
   await tunnel.stop();
-  await server?.close();
-  server = undefined;
   if (studioPowerBlocker !== undefined)
     powerSaveBlocker.stop(studioPowerBlocker);
   studioPowerBlocker = undefined;
@@ -555,7 +573,7 @@ app.whenReady().then(async () => {
               noteTrackIssue: (id, message) =>
                 store!.noteTrackIssue(id, message),
               onObsSources: (sources) => obs?.setSources(sources),
-              writeSegment: (segment) => store!.write(segment),
+              writeSegment: persistSegment,
               addParticipant: (participant) =>
                 store!.addParticipant(participant),
               assets,
@@ -657,6 +675,25 @@ app.whenReady().then(async () => {
                 String(error),
               );
             }
+            liveCompiler?.cancel();
+            liveCompiler = undefined;
+            if (preferences.get().autoCompile === 'ongoing') {
+              try {
+                liveCompiler = await LiveRecordingCompiler.start(
+                  take.directory,
+                  await ffmpegPath(),
+                  {
+                    format: preferences.get().videoExport || 'webm',
+                    bitrateMbps: preferences.get().video?.bitrateMbps || 2,
+                  },
+                );
+              } catch (error) {
+                console.warn(
+                  'Live export unavailable; originals will compile at the end:',
+                  String(error),
+                );
+              }
+            }
             server.prepareRecording(take.id);
             return take;
           }
@@ -677,7 +714,7 @@ app.whenReady().then(async () => {
         case 'writeSegment':
           if (!store || typeof args[0] !== 'object' || args[0] === null)
             throw new Error('No recording destination');
-          return store.write(args[0] as Segment);
+          return persistSegment(args[0] as Segment);
         case 'failRecording':
           if (!store || typeof args[0] !== 'string' || args[0].length > 200)
             throw new Error('Invalid recording failure');
@@ -703,7 +740,12 @@ app.whenReady().then(async () => {
             );
           }
           if (typeof args[0] === 'string') await store.fail(args[0]);
-          return store.finish(server?.recordingOutcome);
+          {
+            const result = await store.finish(server?.recordingOutcome);
+            await liveCompiler?.finish();
+            liveCompiler = undefined;
+            return result;
+          }
         case 'recover':
           return destination
             ? new RecordingStore(destination, quota, quota / 2).recover()
@@ -729,6 +771,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   managedAgent?.cancel();
   compiler.cancel();
+  liveCompiler?.cancel();
   if (shuttingDown) return;
   if (store?.active) {
     event.preventDefault();

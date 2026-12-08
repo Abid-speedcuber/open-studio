@@ -27,6 +27,7 @@ export class Peer {
   private fullVideo?: boolean;
   private previousAudio?: { received: number; lost: number };
   private previousSent?: { bytes: number; at: number };
+  private remote?: MediaStream;
   constructor(
     readonly polite: boolean,
     stream: MediaStream,
@@ -62,6 +63,7 @@ export class Peer {
       );
     }
     const remote = new MediaStream();
+    this.remote = remote;
     this.pc.ontrack = (e) => {
       if (!remote.getTracks().some((t) => t.id === e.track.id))
         remote.addTrack(e.track);
@@ -285,6 +287,8 @@ export class Peer {
     this.pc.onicecandidate = null;
     this.pc.ontrack = null;
     this.pc.ondatachannel = null;
+    this.remote?.getTracks().forEach((track) => track.stop());
+    this.remote = undefined;
     this.pc.onconnectionstatechange = null;
     this.pc.close();
   }

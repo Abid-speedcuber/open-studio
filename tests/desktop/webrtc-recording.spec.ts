@@ -315,9 +315,7 @@ for (const blocked of [false, true])
           .getByRole('button', { name: 'Start recording', exact: true })
           .click();
         await expect(
-          guest.getByText('Recording locally · uploading to host', {
-            exact: true,
-          }),
+          guest.locator('.guest-transfer[data-recording="true"]'),
         ).toBeVisible();
         await guest.evaluate(() =>
           (window as unknown as { testSignal: WebSocket }).testSignal.close(
@@ -371,7 +369,7 @@ for (const blocked of [false, true])
           },
         );
         await expect(
-          guest.getByText('Saved on host', { exact: true }),
+          guest.locator('.guest-transfer[data-upload-state="saved"]'),
         ).toBeVisible();
         for (const page of [host, guest]) {
           const transport = await page.evaluate(
